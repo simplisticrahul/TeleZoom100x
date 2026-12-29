@@ -1,0 +1,88 @@
+package com.telezoom.camera.ui
+
+import android.net.Uri
+import androidx.camera.core.CameraSelector
+import com.telezoom.camera.zoom.HybridZoomEngine
+import com.telezoom.camera.zoom.ZoomPlan
+
+enum class CaptureMode { PHOTO, VIDEO }
+
+enum class FlashOption(val label: String) {
+    OFF("Off"),
+    AUTO("Auto"),
+    ON("On"),
+    TORCH("Torch")
+}
+
+enum class GridOption(val label: String) {
+    OFF("Off"),
+    RULE_OF_THIRDS("3×3"),
+    CROSSHAIR("Crosshair"),
+    GOLDEN("Golden")
+}
+
+enum class EnhanceMode(val label: String, val badge: String) {
+    STANDARD("Standard HD", "HD"),
+    SUPER_RES("3-Frame SR", "SR")
+}
+
+data class GalleryItem(
+    val uri: Uri,
+    val displayName: String,
+    val isVideo: Boolean,
+    val dateAddedSec: Long,
+    val width: Int = 0,
+    val height: Int = 0,
+    val sizeBytes: Long = 0L
+)
+
+data class FocusIndicatorState(
+    val x: Float,
+    val y: Float,
+    val id: Long
+)
+
+data class CameraUiState(
+    val hasCameraPermission: Boolean = false,
+    val hasAudioPermission: Boolean = false,
+    val isCameraReady: Boolean = false,
+    val lensFacing: Int = CameraSelector.LENS_FACING_BACK,
+    val captureMode: CaptureMode = CaptureMode.PHOTO,
+    val hwMinZoom: Float = 1f,
+    val hwMaxZoom: Float = 8f,
+    val zoomPlan: ZoomPlan = HybridZoomEngine.computePlan(
+        targetZoom = 1f,
+        hwMinZoom = 1f,
+        hwMaxZoom = 8f
+    ),
+    val presets: List<Float> = HybridZoomEngine.buildZoomPresets(1f),
+    val zoomLockEnabled: Boolean = false,
+    val showZoomRadar: Boolean = true,
+    val showHorizonLevel: Boolean = true,
+    val levelAngleDegrees: Float = 0f,
+    val flashOption: FlashOption = FlashOption.OFF,
+    val hasFlashUnit: Boolean = false,
+    val gridOption: GridOption = GridOption.RULE_OF_THIRDS,
+    val timerSeconds: Int = 0,
+    val countdownRemaining: Int = 0,
+    val enhanceMode: EnhanceMode = EnhanceMode.SUPER_RES,
+    val sharpenStrength: Float = 0.65f,
+    val saveOriginalWide: Boolean = false,
+    val hapticsEnabled: Boolean = true,
+    val exposureIndex: Int = 0,
+    val minExposureIndex: Int = -4,
+    val maxExposureIndex: Int = 4,
+    val isCapturing: Boolean = false,
+    val burstProgress: Float = 0f,
+    val captureFlashAlpha: Float = 0f,
+    val isRecording: Boolean = false,
+    val recordingDurationSec: Long = 0L,
+    val focusIndicator: FocusIndicatorState? = null,
+    val lastCapturedItem: GalleryItem? = null,
+    val recentMedia: List<GalleryItem> = emptyList(),
+    val showSettingsSheet: Boolean = false,
+    val showGalleryViewer: Boolean = false,
+    val selectedGalleryIndex: Int = 0,
+    val statusToast: String? = null,
+    val errorMessage: String? = null
+)
