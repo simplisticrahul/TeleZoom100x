@@ -30,7 +30,11 @@ Smartphone hardware cameras vary widely (`maxZoomRatio` is typically `5×–10×
 
 ## Download APK
 
-Grab the pre-built debug APK (`TeleZoom100x-v1.0.0-debug.apk`) from the [Releases](https://github.com/simplisticrahul/TeleZoom100x/releases) page, open it on your Android device (Android 8.0 / API 26+), and allow installation from your browser/files app when prompted.
+**[Download TeleZoom100x-v1.0.0-debug.apk (20 MB)](https://github.com/simplisticrahul/TeleZoom100x/raw/refs/heads/main/releases/TeleZoom100x-v1.0.0-debug.apk)**
+
+Open the link on your Android device (Android 8.0 / API 26+), tap the downloaded APK, and allow installation from your browser or Files app when prompted.
+
+> Debug-signed APK built from `main`. All 15 JVM unit tests pass; on-device camera/sensor hardware testing is recommended.
 
 ## Build & Test
 
