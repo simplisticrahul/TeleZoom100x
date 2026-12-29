@@ -8,8 +8,11 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.viewModelScope
 import com.telezoom.camera.camera.CameraController
+import com.telezoom.camera.camera.CinematicLook
 import com.telezoom.camera.camera.MediaRepository
 import com.telezoom.camera.camera.MotionStabilizer
+import com.telezoom.camera.camera.PhotoQualityEnhancer
+import com.telezoom.camera.camera.PhotoStyle
 import com.telezoom.camera.camera.ZoomImageProcessor
 import com.telezoom.camera.moon.LocationAndSkyProvider
 import com.telezoom.camera.moon.LunarEphemeris
@@ -29,7 +32,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlin.math.abs
 import kotlin.math.roundToInt
 
 class CameraViewModel(application: Application) : AndroidViewModel(application) {
@@ -61,8 +63,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private var toastJob: Job? = null
     private var focusClearJob: Job? = null
     private var ephemerisJob: Job? = null
-    private var lastRadarCaptureMs = 0L
+    private var rackZoomJob: Job? = null
     private var isAnalyzingFrame = false
+    private var isUpdatingRadar = false
 
     init {
         refreshLunarEphemeris()
@@ -163,7 +166,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
         _uiState.update { it.copy(lunarSnapshot = snap, moonAngleErrorDeg = errDeg) }
 
-        val phaseKey = "${snap.phaseAngleDeg.roundToInt()}_${Math.toDegrees(snap.brightLimbScreenAngleRad).roundToInt() / 4}"
+        val phaseKey = "${snap.phaseAngleDeg.roundToInt()}_${Math.toDegrees(snap.parallacticScreenAngleRad).roundToInt() / 4}"
         if (phaseKey != lastRenderedPhaseKey) {
             lastRenderedPhaseKey = phaseKey
             renderPreviewMoonDisc(snap)
@@ -196,7 +199,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     previewView = previewView,
                     lensFacing = state.lensFacing,
                     flashOption = state.flashOption,
-                    includeVideoUseCase = true
+                    includeVideoUseCase = true,
+                    oisEnabled = state.oisEnabled,
+                    eisEnabled = state.eisEnabled,
+                    cinematicMode = state.captureMode == CaptureMode.CINEMATIC,
+                    cinematic24Fps = state.cinematic24Fps
                 )
                 val presets = HybridZoomEngine.buildZoomPresets(info.minZoom)
                 val currentZoom = state.zoomPlan.targetZoom.coerceIn(info.minZoom, HybridZoomEngine.MAX_TOTAL_ZOOM)
@@ -216,6 +223,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         hwMinZoom = info.minZoom,
                         hwMaxZoom = info.maxZoom,
                         hasFlashUnit = info.hasFlash,
+                        supportsOis = info.supportsOis,
+                        supportsEis = info.supportsEis,
+                        supportsPreviewStabilization = info.supportsPreviewStabilization,
+                        supports24Fps = info.supports24Fps,
+                        supports4kVideo = info.supports4kVideo,
                         minExposureIndex = info.minExposureIndex,
                         maxExposureIndex = info.maxExposureIndex,
                         exposureIndex = it.exposureIndex.coerceIn(info.minExposureIndex, info.maxExposureIndex),
@@ -231,6 +243,50 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         errorMessage = e.localizedMessage ?: "Unable to initialize camera"
                     )
                 }
+            }
+        }
+    }
+
+    /**
+     * Continuously streams a lightweight live hardware-FOV thumbnail (~8–9 fps) into the
+     * ZoomRadar mini-map whenever the radar is visible so it moves smoothly with the camera
+     * even at 30×–100× digital magnification.
+     */
+    fun updateLiveRadarSnapshot(previewView: PreviewView) {
+        val state = _uiState.value
+        val radarVisible = state.isCameraReady &&
+            state.showZoomRadar &&
+            (state.zoomPlan.targetZoom >= 10f || state.zoomPlan.digitalMultiplier > 1.1f)
+        if (!radarVisible || isUpdatingRadar) return
+
+        val rawBmp = try {
+            previewView.bitmap
+        } catch (_: Exception) {
+            null
+        } ?: return
+
+        isUpdatingRadar = true
+        viewModelScope.launch(Dispatchers.Default) {
+            try {
+                val maxSide = 216
+                val scale = (maxSide.toFloat() / maxOf(rawBmp.width, rawBmp.height).coerceAtLeast(1))
+                    .coerceAtMost(1f)
+                val next = if (scale < 0.96f) {
+                    Bitmap.createScaledBitmap(
+                        rawBmp,
+                        (rawBmp.width * scale).roundToInt().coerceAtLeast(1),
+                        (rawBmp.height * scale).roundToInt().coerceAtLeast(1),
+                        true
+                    ).also { rawBmp.recycle() }
+                } else {
+                    rawBmp
+                }
+                // Let GC reclaim prior small bitmap safely after Compose finishes drawing it.
+                _radarSnapshot.value = next
+            } catch (_: Exception) {
+                runCatching { rawBmp.recycle() }
+            } finally {
+                isUpdatingRadar = false
             }
         }
     }
@@ -336,6 +392,50 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(exposureIndex = clamped, moonAutoEvActive = false) }
     }
 
+    fun toggleOis() {
+        val next = !_uiState.value.oisEnabled
+        _uiState.update { it.copy(oisEnabled = next) }
+        controller.applyLiveStabilization(oisEnabled = next, eisEnabled = _uiState.value.eisEnabled)
+        showToast(
+            when {
+                !_uiState.value.supportsOis -> "OIS not reported by this lens hardware"
+                next -> "Hardware OIS ON"
+                else -> "Hardware OIS OFF"
+            }
+        )
+    }
+
+    fun toggleEis() {
+        val next = !_uiState.value.eisEnabled
+        _uiState.update { it.copy(eisEnabled = next) }
+        controller.applyLiveStabilization(oisEnabled = _uiState.value.oisEnabled, eisEnabled = next)
+        showToast(
+            when {
+                !_uiState.value.supportsEis -> "EIS not reported by this lens hardware"
+                next -> "Hardware EIS ON"
+                else -> "Hardware EIS OFF"
+            }
+        )
+    }
+
+    fun cyclePhotoStyle() {
+        val styles = PhotoStyle.entries
+        val next = styles[(styles.indexOf(_uiState.value.photoStyle) + 1) % styles.size]
+        setPhotoStyle(next)
+    }
+
+    fun setPhotoStyle(style: PhotoStyle) {
+        _uiState.update { it.copy(photoStyle = style) }
+        showToast("Photo Look: ${style.label}")
+    }
+
+    fun cycleCinematicLook() {
+        val looks = CinematicLook.entries
+        val next = looks[(looks.indexOf(_uiState.value.cinematicLook) + 1) % looks.size]
+        _uiState.update { it.copy(cinematicLook = next) }
+        showToast("Cine Look: ${next.label}")
+    }
+
     fun toggleMoonMode(previewView: PreviewView? = null) {
         val next = !_uiState.value.moonModeEnabled
         _uiState.update { it.copy(moonModeEnabled = next) }
@@ -383,9 +483,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setZoom(targetZoom: Float, previewView: PreviewView? = null) {
         val state = _uiState.value
-        if (previewView != null && state.zoomPlan.digitalMultiplier <= 1.05f && targetZoom > state.hwMaxZoom) {
-            captureRadarSnapshot(previewView, force = true)
-        }
         val plan = HybridZoomEngine.computePlan(
             targetZoom = targetZoom,
             hwMinZoom = state.hwMinZoom,
@@ -398,12 +495,32 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         if (targetZoom < 8f && state.moonAutoEvActive) {
             restoreAutoExposureIfNeeded()
         }
-        if (previewView != null && plan.digitalMultiplier <= 1.05f && plan.targetZoom >= 10f) {
-            captureRadarSnapshot(previewView, force = false)
+        if (previewView != null && (plan.targetZoom >= 10f || plan.digitalMultiplier > 1.1f)) {
+            updateLiveRadarSnapshot(previewView)
+        }
+    }
+
+    /**
+     * Smooth cubic ease-in-out rack-zoom animation for cinematic video storytelling.
+     */
+    fun rackZoomTo(targetZoom: Float, durationMs: Long = 950L) {
+        rackZoomJob?.cancel()
+        val startZoom = _uiState.value.zoomPlan.targetZoom
+        val clampedTarget = targetZoom.coerceIn(_uiState.value.hwMinZoom, HybridZoomEngine.MAX_TOTAL_ZOOM)
+        val steps = 36
+        val stepDelay = (durationMs / steps).coerceAtLeast(16L)
+        rackZoomJob = viewModelScope.launch {
+            for (i in 1..steps) {
+                val t = PhotoQualityEnhancer.easeInOutCubic(i.toFloat() / steps)
+                val z = startZoom + (clampedTarget - startZoom) * t
+                setZoom(z)
+                delay(stepDelay)
+            }
         }
     }
 
     fun applyPinchZoom(gestureScale: Float, previewView: PreviewView? = null): Float? {
+        rackZoomJob?.cancel()
         val state = _uiState.value
         val previous = state.zoomPlan.targetZoom
         val next = HybridZoomEngine.applyPinchScale(
@@ -438,40 +555,20 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(zoomPlan = plan) }
     }
 
-    fun resetPan() {
+    fun setPanNormalized(panX: Float, panY: Float) {
         val state = _uiState.value
         val plan = HybridZoomEngine.computePlan(
             targetZoom = state.zoomPlan.targetZoom,
             hwMinZoom = state.hwMinZoom,
             hwMaxZoom = state.hwMaxZoom,
-            panX = 0f,
-            panY = 0f
+            panX = panX.coerceIn(-1f, 1f),
+            panY = panY.coerceIn(-1f, 1f)
         )
         _uiState.update { it.copy(zoomPlan = plan) }
     }
 
-    fun captureRadarSnapshot(previewView: PreviewView, force: Boolean = false) {
-        val now = System.currentTimeMillis()
-        if (!force && now - lastRadarCaptureMs < 700L) return
-        lastRadarCaptureMs = now
-        val bmp = try {
-            previewView.bitmap
-        } catch (_: Exception) {
-            null
-        } ?: return
-        val maxSide = 260
-        val scale = (maxSide.toFloat() / maxOf(bmp.width, bmp.height).coerceAtLeast(1)).coerceAtMost(1f)
-        val small = if (scale < 0.95f) {
-            Bitmap.createScaledBitmap(
-                bmp,
-                (bmp.width * scale).toInt().coerceAtLeast(1),
-                (bmp.height * scale).toInt().coerceAtLeast(1),
-                true
-            ).also { bmp.recycle() }
-        } else {
-            bmp
-        }
-        _radarSnapshot.value = small
+    fun resetPan() {
+        setPanNormalized(0f, 0f)
     }
 
     fun focusAt(viewX: Float, viewY: Float, previewX: Float, previewY: Float) {
@@ -502,9 +599,19 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         showToast(if (next) "Zoom Lock ON • Damped framing" else "Zoom Lock OFF")
     }
 
-    fun setCaptureMode(mode: CaptureMode) {
+    fun setCaptureMode(mode: CaptureMode, lifecycleOwner: LifecycleOwner, previewView: PreviewView) {
         if (_uiState.value.isRecording || _uiState.value.isCapturing) return
+        val prev = _uiState.value.captureMode
+        if (prev == mode) return
         _uiState.update { it.copy(captureMode = mode) }
+        // Rebind when entering/leaving CINEMATIC so 4K / 24fps / stabilized VideoCapture configures properly.
+        if (prev == CaptureMode.CINEMATIC || mode == CaptureMode.CINEMATIC) {
+            bindCamera(lifecycleOwner, previewView)
+            if (mode == CaptureMode.CINEMATIC) {
+                val fpsLabel = if (_uiState.value.cinematic24Fps) "24fps" else "30fps"
+                showToast("Cinematic Mode • $fpsLabel • Smooth Rack Zoom")
+            }
+        }
     }
 
     fun cycleFlash() {
@@ -568,11 +675,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun onShutterPressed() {
         val state = _uiState.value
         if (!state.isCameraReady) return
-        if (state.captureMode == CaptureMode.VIDEO) {
+        if (state.captureMode == CaptureMode.VIDEO || state.captureMode == CaptureMode.CINEMATIC) {
             if (state.isRecording) {
                 controller.stopVideoRecording()
             } else {
-                startVideo()
+                startVideo(isCinematic = state.captureMode == CaptureMode.CINEMATIC)
             }
             return
         }
@@ -598,17 +705,19 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private fun startVideo() {
+    private fun startVideo(isCinematic: Boolean) {
         val audioEnabled = _uiState.value.hasAudioPermission
         val started = controller.startVideoRecording(
             enableAudio = audioEnabled,
+            isCinematic = isCinematic,
             onDurationSec = { sec ->
                 _uiState.update { it.copy(recordingDurationSec = sec) }
             },
             onFinalized = { result ->
                 _uiState.update { it.copy(isRecording = false, recordingDurationSec = 0L) }
                 result.onSuccess {
-                    showToast("Video saved to TeleZoom100x")
+                    val label = if (isCinematic) "Cinematic video" else "Video"
+                    showToast("$label saved to TeleZoom100x")
                     refreshGallery()
                 }.onFailure { err ->
                     showToast("Video error: ${err.localizedMessage ?: "failed"}")
@@ -685,7 +794,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                             digitalMultiplier = snapshot.zoomPlan.digitalMultiplier,
                             sharpenPreference = snapshot.sharpenStrength,
                             saveOriginalWide = snapshot.saveOriginalWide,
-                            isFrontCamera = snapshot.lensFacing == CameraSelector.LENS_FACING_FRONT
+                            isFrontCamera = snapshot.lensFacing == CameraSelector.LENS_FACING_FRONT,
+                            photoStyle = snapshot.photoStyle
                         )
                     }
                 }
@@ -697,9 +807,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     isMoonCapture ->
                         "Saved $label Moon • 5-Frame Real Stack"
                     useBurst ->
-                        "Saved $label photo • 3-Frame SR"
+                        "Saved $label • 3-Frame SR (${snapshot.photoStyle.badge})"
                     else ->
-                        "Saved $label photo"
+                        "Saved $label • ${snapshot.photoStyle.label}"
                 }
                 showToast(toast)
                 refreshGallery(selectNewest = saved.uri.toString())
@@ -774,7 +884,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         sharpenStrength: Float? = null,
         autoMoonDetect: Boolean? = null,
         autoMoonEv: Boolean? = null,
-        moonDetailMode: MoonDetailMode? = null
+        moonDetailMode: MoonDetailMode? = null,
+        cinematic24Fps: Boolean? = null,
+        cinematicLetterbox: Boolean? = null
     ) {
         _uiState.update {
             it.copy(
@@ -785,7 +897,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 sharpenStrength = sharpenStrength ?: it.sharpenStrength,
                 autoMoonDetect = autoMoonDetect ?: it.autoMoonDetect,
                 autoMoonEv = autoMoonEv ?: it.autoMoonEv,
-                moonDetailMode = moonDetailMode ?: it.moonDetailMode
+                moonDetailMode = moonDetailMode ?: it.moonDetailMode,
+                cinematic24Fps = cinematic24Fps ?: it.cinematic24Fps,
+                cinematicLetterbox = cinematicLetterbox ?: it.cinematicLetterbox
             )
         }
     }

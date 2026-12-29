@@ -1,7 +1,10 @@
 package com.telezoom.camera.ui.components
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -23,10 +26,12 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.telezoom.camera.camera.PhotoStyle
 import com.telezoom.camera.moon.LunarEphemeris
 import com.telezoom.camera.ui.CameraUiState
 import com.telezoom.camera.ui.MoonDetailMode
@@ -40,6 +45,11 @@ import kotlin.math.roundToInt
 fun SettingsSheet(
     state: CameraUiState,
     onDismiss: () -> Unit,
+    onToggleOis: () -> Unit,
+    onToggleEis: () -> Unit,
+    onToggleCinematic24Fps: (Boolean) -> Unit,
+    onToggleCinematicLetterbox: (Boolean) -> Unit,
+    onSelectPhotoStyle: (PhotoStyle) -> Unit,
     onToggleRadar: (Boolean) -> Unit,
     onToggleLevel: (Boolean) -> Unit,
     onToggleHaptics: (Boolean) -> Unit,
@@ -72,16 +82,16 @@ fun SettingsSheet(
                 color = OpticColors.TextPrimary
             )
 
-            // Real device hardware telemetry card.
+            // Hardware lens + stabilization telemetry card.
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(OpticColors.SurfaceElevated, RoundedCornerShape(14.dp))
                     .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
-                    text = "ACTIVE LENS TELEMETRY",
+                    text = "HARDWARE OPTICS & STABILIZATION",
                     fontSize = 10.5.sp,
                     fontWeight = FontWeight.Bold,
                     letterSpacing = 0.8.sp,
@@ -92,17 +102,90 @@ fun SettingsSheet(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     TelemetryStat("Min FOV", HybridZoomEngine.formatZoomLabel(state.hwMinZoom))
-                    TelemetryStat("Hardware Max", HybridZoomEngine.formatZoomLabel(state.hwMaxZoom))
-                    TelemetryStat("Hybrid Ceiling", "100×")
+                    TelemetryStat("HW Max", HybridZoomEngine.formatZoomLabel(state.hwMaxZoom))
+                    TelemetryStat("OIS", if (state.supportsOis) (if (state.oisEnabled) "ON" else "OFF") else "N/A")
+                    TelemetryStat("EIS", if (state.supportsEis) (if (state.eisEnabled) "ON" else "OFF") else "N/A")
                 }
-                Spacer(Modifier.height(2.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    TelemetryStat("Video Max", if (state.supports4kVideo) "4K UHD" else "1080p")
+                    TelemetryStat("24fps Cine", if (state.supports24Fps) "Supported" else "30fps")
+                    TelemetryStat("Photo Look", state.photoStyle.badge)
+                }
+                Spacer(Modifier.height(1.dp))
                 Text(
-                    text = "Up to ${HybridZoomEngine.formatZoomLabel(state.hwMaxZoom)} uses your phone's real optical & ISP zoom. Above ${HybridZoomEngine.formatZoomLabel(state.hwMaxZoom)} up to 100×, the app applies live GPU crop preview, gyro-assisted Zoom Lock, multi-step progressive upscaling, and optional multi-frame noise averaging.",
-                    fontSize = 12.sp,
-                    lineHeight = 16.5.sp,
+                    text = "Hardware OIS & EIS are requested directly via Camera2Interop & CameraX 1.4 when reported by your phone's lens. Photographic Style applies shadow lift, highlight roll-off, chroma shadow denoise, and smart vibrance for balanced dynamic range.",
+                    fontSize = 11.5.sp,
+                    lineHeight = 16.sp,
                     color = OpticColors.TextSecondary
                 )
             }
+
+            // Stabilization & Cinematic controls.
+            SettingSwitchRow(
+                title = "Optical Image Stabilization (OIS)",
+                subtitle = if (state.supportsOis) "Physical lens stabilization via Camera2" else "Not reported by active lens",
+                checked = state.oisEnabled && state.supportsOis,
+                onCheckedChange = { onToggleOis() }
+            )
+            SettingSwitchRow(
+                title = "Electronic Image Stabilization (EIS)",
+                subtitle = if (state.supportsEis) "Video & preview electronic stabilization" else "Not reported by active lens",
+                checked = state.eisEnabled && state.supportsEis,
+                onCheckedChange = { onToggleEis() }
+            )
+            SettingSwitchRow(
+                title = "Cinematic 24fps Cadence",
+                subtitle = "Prefer 24fps film cadence (when lens supports) in Cinematic mode",
+                checked = state.cinematic24Fps,
+                onCheckedChange = onToggleCinematic24Fps
+            )
+            SettingSwitchRow(
+                title = "2.39:1 Letterbox Framing Guides",
+                subtitle = "Show widescreen cinema framing bars in Cinematic mode",
+                checked = state.cinematicLetterbox,
+                onCheckedChange = onToggleCinematicLetterbox
+            )
+
+            // Photo Style quick selector strip.
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "Photo Tone Engine (${state.photoStyle.label})",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = OpticColors.TextPrimary
+                )
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    PhotoStyle.entries.forEach { style ->
+                        val active = style == state.photoStyle
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(
+                                    if (active) OpticColors.ExtremeAmber else OpticColors.SurfaceElevated
+                                )
+                                .clickable {
+                                    onSelectPhotoStyle(style)
+                                }
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = style.badge,
+                                color = if (active) Color(0xFF161105) else OpticColors.TextPrimary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(color = OpticColors.Hairline)
 
             // Live location- and time-aware lunar ephemeris card.
             state.lunarSnapshot?.let { lunar ->
@@ -153,8 +236,6 @@ fun SettingsSheet(
                 }
             }
 
-            HorizontalDivider(color = OpticColors.Hairline)
-
             SettingSwitchRow(
                 title = "Auto Moon Detection",
                 subtitle = "Detect bright lunar orb above 8× using sky contrast + compass",
@@ -177,8 +258,8 @@ fun SettingsSheet(
             HorizontalDivider(color = OpticColors.Hairline)
 
             SettingSwitchRow(
-                title = "Zoom Radar Mini-Map",
-                subtitle = "Show floating finder frame with crop target above 10×",
+                title = "Live Zoom Radar Mini-Map",
+                subtitle = "Stream live moving finder frame with drag-to-aim above 10×",
                 checked = state.showZoomRadar,
                 onCheckedChange = onToggleRadar
             )
@@ -215,7 +296,7 @@ fun SettingsSheet(
                             color = OpticColors.TextPrimary
                         )
                         Text(
-                            text = "Edge-aware unsharp mask applied above hardware max",
+                            text = "Extra edge clarity applied above hardware max zoom",
                             fontSize = 12.sp,
                             color = OpticColors.TextSecondary
                         )
@@ -245,10 +326,10 @@ fun SettingsSheet(
 @Composable
 private fun TelemetryStat(label: String, value: String) {
     Column {
-        Text(text = label, fontSize = 11.sp, color = OpticColors.TextSecondary)
+        Text(text = label, fontSize = 10.5.sp, color = OpticColors.TextSecondary)
         Text(
             text = value,
-            fontSize = 17.sp,
+            fontSize = 14.5.sp,
             fontWeight = FontWeight.Bold,
             color = OpticColors.TextPrimary
         )

@@ -211,6 +211,16 @@ fun CameraScreen(viewModel: CameraViewModel) {
         }
     }
 
+    // Continuous live feed (~9 fps) for ZoomRadar mini-map so it moves smoothly with the camera even at 100x.
+    LaunchedEffect(state.isCameraReady) {
+        if (state.isCameraReady) {
+            while (true) {
+                viewModel.updateLiveRadarSnapshot(previewView)
+                delay(110L)
+            }
+        }
+    }
+
     if (!state.hasCameraPermission) {
         PermissionGateScreen(
             onGrantClick = { permissionLauncher.launch(permissionsToRequest) },
@@ -364,6 +374,35 @@ fun CameraScreen(viewModel: CameraViewModel) {
                 )
             }
 
+            // Cinematic 2.39:1 letterbox framing guides & subtle live film look tint.
+            if (state.captureMode == CaptureMode.CINEMATIC) {
+                val tintColor = when (state.cinematicLook) {
+                    com.telezoom.camera.camera.CinematicLook.TEAL_ORANGE -> Color(0x18007B8A)
+                    com.telezoom.camera.camera.CinematicLook.FILM -> Color(0x18D4A253)
+                    com.telezoom.camera.camera.CinematicLook.NOIR -> Color(0x450B0D12)
+                    com.telezoom.camera.camera.CinematicLook.NATURAL -> Color.Transparent
+                }
+                if (tintColor != Color.Transparent) {
+                    Box(modifier = Modifier.fillMaxSize().background(tintColor))
+                }
+                if (state.cinematicLetterbox) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(106.dp)
+                            .align(Alignment.TopCenter)
+                            .background(Color.Black.copy(alpha = 0.88f))
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(150.dp)
+                            .align(Alignment.BottomCenter)
+                            .background(Color.Black.copy(alpha = 0.88f))
+                    )
+                }
+            }
+
             // Shutter blink feedback.
             if (state.captureFlashAlpha > 0f) {
                 Box(
@@ -434,7 +473,7 @@ fun CameraScreen(viewModel: CameraViewModel) {
             )
         }
 
-        // Recording indicator pill when shooting video.
+        // Recording indicator pill when shooting video or cinematic.
         AnimatedVisibility(
             visible = state.isRecording,
             enter = fadeIn(),
@@ -458,8 +497,11 @@ fun CameraScreen(viewModel: CameraViewModel) {
                 )
                 val mm = state.recordingDurationSec / 60
                 val ss = state.recordingDurationSec % 60
+                val suffix = if (state.captureMode == CaptureMode.CINEMATIC) {
+                    if (state.cinematic24Fps) " • 24FPS" else " • 30FPS"
+                } else ""
                 Text(
-                    text = String.format(Locale.US, "%02d:%02d", mm, ss),
+                    text = String.format(Locale.US, "%02d:%02d%s", mm, ss, suffix),
                     color = Color.White,
                     fontSize = 12.5.sp,
                     fontWeight = FontWeight.Bold
@@ -467,7 +509,7 @@ fun CameraScreen(viewModel: CameraViewModel) {
             }
         }
 
-        // Floating Zoom Radar finder box above 10x or during digital crop.
+        // Live-streaming floating Zoom Radar finder box above 10x or during digital crop.
         AnimatedVisibility(
             visible = state.showZoomRadar &&
                 (state.zoomPlan.targetZoom >= 10f || state.zoomPlan.digitalMultiplier > 1.1f),
@@ -481,12 +523,16 @@ fun CameraScreen(viewModel: CameraViewModel) {
             ZoomRadar(
                 snapshot = radarSnapshot,
                 cropInHardwareFrame = state.zoomPlan.cropInHardwareFrame,
+                digitalMultiplier = state.zoomPlan.digitalMultiplier,
                 zoomLockEnabled = state.zoomLockEnabled,
                 onToggleLock = {
                     viewModel.toggleZoomLock()
                     if (state.hapticsEnabled) {
                         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                     }
+                },
+                onDragPanTo = { nx, ny ->
+                    viewModel.setPanNormalized(nx, ny)
                 },
                 onResetCenter = {
                     viewModel.resetPan()
@@ -552,8 +598,17 @@ fun CameraScreen(viewModel: CameraViewModel) {
                 .navigationBarsPadding()
                 .padding(bottom = 12.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(7.dp)
         ) {
+            // Compact live hardware OIS / EIS / Photographic Style / Cine Look bar.
+            StabilizationAndLookRow(
+                state = state,
+                onToggleOis = { viewModel.toggleOis() },
+                onToggleEis = { viewModel.toggleEis() },
+                onCyclePhotoStyle = { viewModel.cyclePhotoStyle() },
+                onCycleCineLook = { viewModel.cycleCinematicLook() }
+            )
+
             ZoomTelemetryBadge(
                 state = state,
                 onToggleLock = { viewModel.toggleZoomLock() }
@@ -564,7 +619,13 @@ fun CameraScreen(viewModel: CameraViewModel) {
                 currentZoom = state.zoomPlan.targetZoom,
                 hwMaxZoom = state.hwMaxZoom,
                 onPresetTap = { preset ->
-                    viewModel.setZoom(preset, previewView)
+                    if (state.captureMode == CaptureMode.CINEMATIC && state.isRecording) {
+                        viewModel.rackZoomTo(preset)
+                    } else if (state.captureMode == CaptureMode.CINEMATIC) {
+                        viewModel.rackZoomTo(preset, durationMs = 700L)
+                    } else {
+                        viewModel.setZoom(preset, previewView)
+                    }
                     if (state.hapticsEnabled) {
                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     }
@@ -588,7 +649,7 @@ fun CameraScreen(viewModel: CameraViewModel) {
             ModeSwitchRow(
                 currentMode = state.captureMode,
                 enabled = !state.isRecording && !state.isCapturing,
-                onModeSelected = { viewModel.setCaptureMode(it) }
+                onModeSelected = { viewModel.setCaptureMode(it, lifecycleOwner, previewView) }
             )
 
             CaptureDock(
@@ -617,6 +678,16 @@ fun CameraScreen(viewModel: CameraViewModel) {
             SettingsSheet(
                 state = state,
                 onDismiss = { viewModel.setSettingsSheetVisible(false) },
+                onToggleOis = { viewModel.toggleOis() },
+                onToggleEis = { viewModel.toggleEis() },
+                onToggleCinematic24Fps = {
+                    viewModel.updateSettings(cinematic24Fps = it)
+                    if (state.captureMode == CaptureMode.CINEMATIC) {
+                        viewModel.bindCamera(lifecycleOwner, previewView)
+                    }
+                },
+                onToggleCinematicLetterbox = { viewModel.updateSettings(cinematicLetterbox = it) },
+                onSelectPhotoStyle = { viewModel.setPhotoStyle(it) },
                 onToggleRadar = { viewModel.updateSettings(showZoomRadar = it) },
                 onToggleLevel = { viewModel.updateSettings(showHorizonLevel = it) },
                 onToggleHaptics = { viewModel.updateSettings(hapticsEnabled = it) },
@@ -862,6 +933,105 @@ private fun ZoomPresetStrip(
 }
 
 @Composable
+private fun StabilizationAndLookRow(
+    state: CameraUiState,
+    onToggleOis: () -> Unit,
+    onToggleEis: () -> Unit,
+    onCyclePhotoStyle: () -> Unit,
+    onCycleCineLook: () -> Unit
+) {
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        val oisActive = state.oisEnabled && state.supportsOis
+        MiniStatusChip(
+            text = "OIS",
+            active = oisActive,
+            supported = state.supportsOis,
+            activeColor = OpticColors.OpticalEmerald,
+            onClick = onToggleOis
+        )
+        val eisActive = state.eisEnabled && state.supportsEis
+        MiniStatusChip(
+            text = "EIS",
+            active = eisActive,
+            supported = state.supportsEis,
+            activeColor = OpticColors.OpticalEmerald,
+            onClick = onToggleEis
+        )
+        when (state.captureMode) {
+            CaptureMode.PHOTO -> {
+                MiniStatusChip(
+                    text = state.photoStyle.badge,
+                    active = state.photoStyle != com.telezoom.camera.camera.PhotoStyle.OFF,
+                    supported = true,
+                    activeColor = OpticColors.ExtremeAmber,
+                    onClick = onCyclePhotoStyle
+                )
+            }
+            CaptureMode.CINEMATIC -> {
+                MiniStatusChip(
+                    text = state.cinematicLook.label.uppercase(),
+                    active = true,
+                    supported = true,
+                    activeColor = OpticColors.HybridCyan,
+                    onClick = onCycleCineLook
+                )
+                MiniStatusChip(
+                    text = if (state.supports4kVideo) "4K" else "FHD",
+                    active = true,
+                    supported = true,
+                    activeColor = OpticColors.ExtremeAmber,
+                    onClick = {}
+                )
+            }
+            CaptureMode.VIDEO -> {
+                MiniStatusChip(
+                    text = "HD",
+                    active = true,
+                    supported = true,
+                    activeColor = OpticColors.TextPrimary,
+                    onClick = {}
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MiniStatusChip(
+    text: String,
+    active: Boolean,
+    supported: Boolean,
+    activeColor: Color,
+    onClick: () -> Unit
+) {
+    val bg = if (active) activeColor.copy(alpha = 0.20f) else OpticColors.SurfaceGlass
+    val fg = when {
+        active -> activeColor
+        !supported -> OpticColors.TextSecondary.copy(alpha = 0.45f)
+        else -> OpticColors.TextSecondary
+    }
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(bg)
+            .border(0.8.dp, if (active) activeColor.copy(alpha = 0.5f) else OpticColors.Hairline, RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 3.dp)
+    ) {
+        Text(
+            text = text,
+            color = fg,
+            fontSize = 9.5.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 0.5.sp
+        )
+    }
+}
+
+@Composable
 private fun ModeSwitchRow(
     currentMode: CaptureMode,
     enabled: Boolean,
@@ -877,10 +1047,11 @@ private fun ModeSwitchRow(
                 text = mode.name,
                 color = when {
                     selected && mode == CaptureMode.VIDEO -> OpticColors.RecordCrimson
+                    selected && mode == CaptureMode.CINEMATIC -> OpticColors.HybridCyan
                     selected -> OpticColors.ExtremeAmber
                     else -> OpticColors.TextSecondary
                 },
-                fontSize = 12.5.sp,
+                fontSize = 12.sp,
                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                 letterSpacing = 1.sp,
                 modifier = Modifier
@@ -939,6 +1110,7 @@ private fun CaptureDock(
         }
 
         // Tactile flagship shutter button with burst progress ring.
+        val isVideoMode = captureMode == CaptureMode.VIDEO || captureMode == CaptureMode.CINEMATIC
         Box(
             modifier = Modifier
                 .size(82.dp)
@@ -947,7 +1119,7 @@ private fun CaptureDock(
         ) {
             Canvas(modifier = Modifier.fillMaxSize()) {
                 drawCircle(
-                    color = Color.White,
+                    color = if (captureMode == CaptureMode.CINEMATIC) OpticColors.ExtremeAmber else Color.White,
                     style = Stroke(width = 3.6.dp.toPx())
                 )
                 if (isCapturing && burstProgress > 0f) {
@@ -971,7 +1143,7 @@ private fun CaptureDock(
                     modifier = Modifier
                         .size(66.dp)
                         .background(
-                            color = if (captureMode == CaptureMode.VIDEO) OpticColors.RecordCrimson else Color.White,
+                            color = if (isVideoMode) OpticColors.RecordCrimson else Color.White,
                             shape = CircleShape
                         ),
                     contentAlignment = Alignment.Center

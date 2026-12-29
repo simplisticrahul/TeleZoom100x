@@ -2,10 +2,12 @@ package com.telezoom.camera.ui
 
 import android.net.Uri
 import androidx.camera.core.CameraSelector
+import com.telezoom.camera.camera.CinematicLook
+import com.telezoom.camera.camera.PhotoStyle
 import com.telezoom.camera.zoom.HybridZoomEngine
 import com.telezoom.camera.zoom.ZoomPlan
 
-enum class CaptureMode { PHOTO, VIDEO }
+enum class CaptureMode { PHOTO, VIDEO, CINEMATIC }
 
 enum class FlashOption(val label: String) {
     OFF("Off"),
@@ -63,6 +65,17 @@ data class CameraUiState(
     ),
     val presets: List<Float> = HybridZoomEngine.buildZoomPresets(1f),
     val zoomLockEnabled: Boolean = false,
+    val supportsOis: Boolean = false,
+    val oisEnabled: Boolean = true,
+    val supportsEis: Boolean = false,
+    val eisEnabled: Boolean = true,
+    val supportsPreviewStabilization: Boolean = false,
+    val supports24Fps: Boolean = false,
+    val supports4kVideo: Boolean = false,
+    val cinematic24Fps: Boolean = true,
+    val cinematicLetterbox: Boolean = true,
+    val cinematicLook: CinematicLook = CinematicLook.TEAL_ORANGE,
+    val photoStyle: PhotoStyle = PhotoStyle.NATURAL,
     val showZoomRadar: Boolean = true,
     val showHorizonLevel: Boolean = true,
     val levelAngleDegrees: Float = 0f,

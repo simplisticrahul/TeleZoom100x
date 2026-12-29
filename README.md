@@ -17,8 +17,10 @@ Smartphone hardware cameras vary widely (`maxZoomRatio` is typically `5×–10×
 
 - **Logarithmic Zoom Ruler & Dynamic Presets** (`0.6×` when supported, `1×`, `2×`, `5×`, `10×`, `30×`, `50×`, `100×`) with optical/hybrid/digital color zones and haptic detents.
 - **Pinch-to-Zoom, Drag-to-Pan, Tap-to-Focus & Double-Tap Jump** (`1× ↔ 10× ↔ 30×`), with coordinate-inverted AF/AE metering even when digitally zoomed.
-- **Floating Zoom Radar (PiP Finder Map)** auto-appears above `10×` showing your exact crop target inside the hardware frame, tap-to-recenter, and **Zoom Lock** toggle.
-- **Gyro-Assisted Zoom Lock Stabilization**: dampens pinch/pan sensitivity above `20×` and uses a leaky-integrated gyroscope offset to steady handheld micro-tremors.
+- **Live Interactive Zoom Radar (PiP Finder Map)** streams at ~9 fps even at `30×–100×` digital zoom, shows a `LIVE` dot and active crop crosshair box, supports direct drag-to-aim panning inside the mini-map, tap-to-recenter, and **Zoom Lock** toggle.
+- **Hardware OIS & EIS Stabilization**: probes real device lens capabilities via `Camera2Interop` & CameraX 1.4 (`LENS_OPTICAL_STABILIZATION_MODE_ON`, `CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION` / `ON`, `setVideoStabilizationEnabled`, `setPreviewStabilizationEnabled`), with live toggle chips (`OIS` / `EIS`) layered with gyro **Zoom Lock**.
+- **Cinematic Video Mode (`CINEMATIC`)**: prefers `4K UHD` → `1080p FHD` with `24fps` film cadence (when supported by lens), hardware stabilization, `2.39:1` anamorphic framing guides, live film looks (`Cine Teal`, `Warm Film`, `Noir`, `Natural`), and smooth cubic ease-in-out **Rack Zoom** when tapping presets while recording.
+- **Computational Photo Tone Engine** ([`PhotoQualityEnhancer`](app/src/main/java/com/telezoom/camera/camera/PhotoQualityEnhancer.kt)): high-quality Camera2 ISP requests (`TONEMAP`, `EDGE`, `NOISE_REDUCTION`, `SHADING`, `HOT_PIXEL`) paired with chroma-only shadow denoise, adaptive shadow lift, smooth highlight roll-off, smart skin-safe vibrance, and Photographic Styles (`PRO`, `RICH`, `WARM`, `COOL`, `ISP`).
 - **3-Frame Super-Res Capture (`SR`)**: captures 3 rapid frames above hardware max, crops, averages pixel buffers to attenuate noise, progressively upscales in `<= 2×` steps, and applies edge-aware unsharp masking.
 - **Location & Time-Aware Moon Zoom (`MOON`)**:
   - Uses GPS/network location (`LocationManager`) + UTC clock to compute live Moon phase, illumination %, distance, angular diameter, Altitude, Azimuth, and hemisphere-accurate bright-limb tilt ([`LunarEphemeris`](app/src/main/java/com/telezoom/camera/moon/LunarEphemeris.kt)).
@@ -30,12 +32,12 @@ Smartphone hardware cameras vary widely (`maxZoomRatio` is typically `5×–10×
 
 - `app/src/main/java/com/telezoom/camera/zoom/` — Pure Kotlin `HybridZoomEngine` & `ImageEnhancer` (unit-tested on JVM)
 - `app/src/main/java/com/telezoom/camera/moon/` — Pure Kotlin `LunarEphemeris`, `MoonDetector`, `LunarSurfaceRenderer`, `MoonEnhancer`, and Android `LocationAndSkyProvider`
-- `app/src/main/java/com/telezoom/camera/camera/` — `CameraController` (CameraX), `ZoomImageProcessor`, `MotionStabilizer`, `MediaRepository`
+- `app/src/main/java/com/telezoom/camera/camera/` — `CameraController` (CameraX + Camera2Interop OIS/EIS/Cinematic), `PhotoQualityEnhancer`, `ZoomImageProcessor`, `MotionStabilizer`, `MediaRepository`
 - `app/src/main/java/com/telezoom/camera/ui/` — `CameraViewModel`, `CameraScreen`, and modular Compose components (`ZoomRuler`, `ZoomRadar`, `MoonHud`, `ViewfinderOverlays`, `SettingsSheet`, `GalleryViewer`)
 
 ## Download APK
 
-**[Download TeleZoom100x-v1.1.0-debug.apk (20 MB)](https://github.com/simplisticrahul/TeleZoom100x/raw/refs/heads/main/releases/TeleZoom100x-v1.1.0-debug.apk)**
+**[Download TeleZoom100x-v1.2.0-debug.apk (~20 MB)](https://github.com/simplisticrahul/TeleZoom100x/raw/refs/heads/main/releases/TeleZoom100x-v1.2.0-debug.apk)**
 
 Open the link on your Android device (Android 8.0 / API 26+), tap the downloaded APK, and allow installation from your browser or Files app when prompted.
 

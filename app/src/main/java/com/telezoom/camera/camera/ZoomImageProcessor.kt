@@ -54,7 +54,8 @@ object ZoomImageProcessor {
         digitalMultiplier: Float,
         sharpenPreference: Float,
         saveOriginalWide: Boolean,
-        isFrontCamera: Boolean = false
+        isFrontCamera: Boolean = false,
+        photoStyle: PhotoStyle = PhotoStyle.NATURAL
     ): ProcessedPhotoResult {
         require(jpegFrames.isNotEmpty()) { "No JPEG frames captured" }
 
@@ -73,8 +74,8 @@ object ZoomImageProcessor {
             )
         }
 
-        // Fast path: full optical/hardware range with single shot -> write raw JPEG untouched.
-        if (digitalMultiplier <= 1.005f && jpegFrames.size == 1) {
+        // Fast path: raw untouched JPEG only when PhotoStyle is OFF and single optical shot.
+        if (digitalMultiplier <= 1.005f && jpegFrames.size == 1 && photoStyle == PhotoStyle.OFF) {
             val bytes = jpegFrames.first()
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
@@ -131,27 +132,44 @@ object ZoomImageProcessor {
                 croppedBitmaps.first()
             }
 
+            // Preserve high resolution for optical shots while keeping digital/burst crops OOM-safe.
+            val maxEdge = if (digitalMultiplier <= 1.05f) 3200 else 2560
             val (outW, outH) = ImageEnhancer.computeOutputDimensions(
                 cropWidth = baseBitmap.width,
                 cropHeight = baseBitmap.height,
                 minLongEdge = 1440,
-                maxLongEdge = 2560
+                maxLongEdge = maxEdge
             )
             val upscaled = stepwiseScale(baseBitmap, outW, outH)
             if (upscaled !== baseBitmap && !croppedBitmaps.contains(baseBitmap)) {
                 baseBitmap.recycle()
             }
 
+            // Extra unsharp mask only for digitally zoomed crops (above hardware max).
             val sharpenAmount = ImageEnhancer.recommendedSharpenAmount(
                 digitalMultiplier = digitalMultiplier,
                 userPreference = sharpenPreference
             )
-            val finalBitmap = if (sharpenAmount > 0.02f) {
-                val sharpened = sharpenBitmap(upscaled, sharpenAmount)
-                upscaled.recycle()
-                sharpened
+            val sharpened = if (sharpenAmount > 0.02f) {
+                val s = sharpenBitmap(upscaled, sharpenAmount)
+                if (upscaled !== baseBitmap) upscaled.recycle()
+                s
             } else {
                 upscaled
+            }
+
+            // Apply natural computational finishing (shadow lift, highlight roll-off, chroma denoise, vibrance).
+            val finalBitmap = if (photoStyle != PhotoStyle.OFF) {
+                val w = sharpened.width
+                val h = sharpened.height
+                val px = IntArray(w * h)
+                sharpened.getPixels(px, 0, w, 0, 0, w, h)
+                val finished = PhotoQualityEnhancer.enhancePhotoPixels(px, w, h, photoStyle)
+                val outBmp = Bitmap.createBitmap(finished, w, h, Bitmap.Config.ARGB_8888)
+                if (!croppedBitmaps.contains(sharpened)) sharpened.recycle()
+                outBmp
+            } else {
+                sharpened
             }
 
             val name = "TZ_${timestamp}_${zoomTag}.jpg"
@@ -160,8 +178,8 @@ object ZoomImageProcessor {
                     context = context,
                     bitmap = finalBitmap,
                     displayName = name,
-                    quality = 94,
-                    description = "TeleZoom ${HybridZoomEngine.formatZoomLabel(targetZoom)} (digital ${String.format(Locale.US, "%.1f", digitalMultiplier)}x)"
+                    quality = 96,
+                    description = "TeleZoom ${HybridZoomEngine.formatZoomLabel(targetZoom)} • ${photoStyle.label}"
                 )
             } finally {
                 if (!croppedBitmaps.contains(finalBitmap)) {
