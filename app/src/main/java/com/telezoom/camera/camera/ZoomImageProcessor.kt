@@ -10,6 +10,12 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.exifinterface.media.ExifInterface
+import com.telezoom.camera.moon.LunarSnapshot
+import com.telezoom.camera.moon.LunarSurfaceRenderer
+import com.telezoom.camera.moon.LunarTextureLoader
+import com.telezoom.camera.moon.MoonDetection
+import com.telezoom.camera.moon.MoonDetector
+import com.telezoom.camera.moon.MoonEnhancer
 import com.telezoom.camera.zoom.CropRegion
 import com.telezoom.camera.zoom.HybridZoomEngine
 import com.telezoom.camera.zoom.ImageEnhancer
@@ -163,6 +169,162 @@ object ZoomImageProcessor {
                 }
             }
             return result
+        } finally {
+            for (bmp in croppedBitmaps) {
+                if (!bmp.isRecycled) bmp.recycle()
+            }
+        }
+    }
+
+    /**
+     * Specialized lunar capture pipeline:
+     * aligns up to 5 burst frames by lunar centroid, crushes sky haze, boosts mid-tone
+     * crater clarity strictly inside the disc, and (when [useAstroFusion] is enabled)
+     * fuses location- and time-accurate selenographic lunar relief onto the detected orb.
+     */
+    fun processAndSaveMoon(
+        context: Context,
+        jpegFrames: List<ByteArray>,
+        cropRegion: CropRegion,
+        targetZoom: Float,
+        sharpenPreference: Float,
+        lunarSnapshot: LunarSnapshot?,
+        fallbackDetection: MoonDetection,
+        useAstroFusion: Boolean,
+        saveOriginalWide: Boolean,
+        isFrontCamera: Boolean = false
+    ): ProcessedPhotoResult {
+        require(jpegFrames.isNotEmpty()) { "No JPEG frames captured" }
+
+        val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
+        val zoomTag = HybridZoomEngine.formatZoomLabel(targetZoom, compact = true)
+            .replace("×", "x")
+            .replace(".", "_")
+
+        if (saveOriginalWide) {
+            saveRawJpeg(
+                context = context,
+                jpegBytes = jpegFrames.first(),
+                displayName = "TZ_MOON_${timestamp}_BASE.jpg",
+                description = "TeleZoom moon uncropped reference frame"
+            )
+        }
+
+        val croppedBitmaps = mutableListOf<Bitmap>()
+        try {
+            var baseW = 0
+            var baseH = 0
+            for (bytes in jpegFrames) {
+                val oriented = decodeOrientedBitmap(bytes, mirrorHorizontal = isFrontCamera) ?: continue
+                val cropped = cropNormalized(oriented, cropRegion)
+                if (cropped !== oriented) oriented.recycle()
+
+                if (baseW == 0) {
+                    val (capW, capH) = ImageEnhancer.computeOutputDimensions(
+                        cropWidth = cropped.width,
+                        cropHeight = cropped.height,
+                        minLongEdge = 1024,
+                        maxLongEdge = 1440
+                    )
+                    val scaled = stepwiseScale(cropped, capW, capH)
+                    if (scaled !== cropped) cropped.recycle()
+                    baseW = scaled.width
+                    baseH = scaled.height
+                    croppedBitmaps += scaled
+                } else {
+                    val aligned = if (cropped.width == baseW && cropped.height == baseH) {
+                        cropped
+                    } else {
+                        val resized = Bitmap.createScaledBitmap(cropped, baseW, baseH, true)
+                        cropped.recycle()
+                        resized
+                    }
+                    croppedBitmaps += aligned
+                }
+            }
+
+            if (croppedBitmaps.isEmpty()) {
+                throw IOException("Failed to decode captured moon frames")
+            }
+
+            val count = baseW * baseH
+            val frameArrays = croppedBitmaps.map { bmp ->
+                IntArray(count).also { bmp.getPixels(it, 0, baseW, 0, 0, baseW, baseH) }
+            }
+
+            val stacked = MoonEnhancer.alignAndStackMoonFrames(frameArrays, baseW, baseH)
+
+            // Refine detection on the stacked image so enhancement locks tightly onto the real moon orb.
+            val refined = MoonDetector.detect(
+                pixels = stacked,
+                width = baseW,
+                height = baseH,
+                ephemerisAngleErrorDeg = if (fallbackDetection.isEphemerisAligned) 5.0 else null,
+                moonAboveHorizon = lunarSnapshot?.isAboveHorizon,
+                totalZoom = targetZoom
+            )
+            val activeDetection = if (refined.detected || refined.confidence >= 0.38f) {
+                refined
+            } else {
+                fallbackDetection
+            }
+
+            val realEnhanced = MoonEnhancer.enhanceRealMoonPixels(
+                src = stacked,
+                width = baseW,
+                height = baseH,
+                detection = activeDetection,
+                sharpenStrength = (sharpenPreference * 1.2f).coerceIn(0.35f, 1.25f)
+            )
+
+            val shouldFuse = useAstroFusion && lunarSnapshot != null && (activeDetection.detected || fallbackDetection.detected)
+            val finalPixels = if (shouldFuse) {
+                val discSize = (min(baseW, baseH) * activeDetection.radiusNorm / 0.47f)
+                    .roundToInt()
+                    .coerceIn(224, 960)
+                val textures = LunarTextureLoader.getTextures(context)
+                val astroDisc = LunarSurfaceRenderer.renderLunarDisc(
+                    snapshot = lunarSnapshot!!,
+                    sizePx = discSize,
+                    includeEarthshine = true,
+                    textures = textures
+                )
+                MoonEnhancer.fuseWithAstroDetail(
+                    realEnhanced = realEnhanced,
+                    width = baseW,
+                    height = baseH,
+                    detection = activeDetection,
+                    lunarDisc = astroDisc,
+                    discSizePx = discSize,
+                    blendWeight = 0.86f
+                )
+            } else {
+                realEnhanced
+            }
+
+            val modeTag = if (shouldFuse) "ASTRO" else "REAL"
+            val name = "TZ_MOON_${timestamp}_${zoomTag}_$modeTag.jpg"
+            val desc = buildString {
+                append("TeleZoom ${HybridZoomEngine.formatZoomLabel(targetZoom)} Moon • $modeTag")
+                if (lunarSnapshot != null) {
+                    append(" • ${lunarSnapshot.phaseName} ${lunarSnapshot.illuminationPercent}%")
+                    append(String.format(Locale.US, " • Alt %.0f° Az %.0f°", lunarSnapshot.altitudeDeg, lunarSnapshot.azimuthDeg))
+                    append(String.format(Locale.US, " • %.2f, %.2f", lunarSnapshot.latitudeDeg, lunarSnapshot.longitudeDeg))
+                }
+            }
+
+            val outBitmap = Bitmap.createBitmap(finalPixels, baseW, baseH, Bitmap.Config.ARGB_8888)
+            return try {
+                saveBitmapJpeg(
+                    context = context,
+                    bitmap = outBitmap,
+                    displayName = name,
+                    quality = 95,
+                    description = desc
+                )
+            } finally {
+                outBitmap.recycle()
+            }
         } finally {
             for (bmp in croppedBitmaps) {
                 if (!bmp.isRecycled) bmp.recycle()

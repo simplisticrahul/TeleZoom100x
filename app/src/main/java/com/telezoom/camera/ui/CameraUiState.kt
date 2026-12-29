@@ -26,6 +26,11 @@ enum class EnhanceMode(val label: String, val badge: String) {
     SUPER_RES("3-Frame SR", "SR")
 }
 
+enum class MoonDetailMode(val label: String, val badge: String) {
+    REAL_STACK("Real Stack", "REAL"),
+    ASTRO_FUSION("Astro Detail", "ASTRO")
+}
+
 data class GalleryItem(
     val uri: Uri,
     val displayName: String,
@@ -45,6 +50,7 @@ data class FocusIndicatorState(
 data class CameraUiState(
     val hasCameraPermission: Boolean = false,
     val hasAudioPermission: Boolean = false,
+    val hasLocationPermission: Boolean = false,
     val isCameraReady: Boolean = false,
     val lensFacing: Int = CameraSelector.LENS_FACING_BACK,
     val captureMode: CaptureMode = CaptureMode.PHOTO,
@@ -72,6 +78,16 @@ data class CameraUiState(
     val exposureIndex: Int = 0,
     val minExposureIndex: Int = -4,
     val maxExposureIndex: Int = 4,
+    val moonModeEnabled: Boolean = false,
+    val autoMoonDetect: Boolean = true,
+    val autoMoonEv: Boolean = true,
+    val moonDetailMode: MoonDetailMode = MoonDetailMode.ASTRO_FUSION,
+    val lunarSnapshot: com.telezoom.camera.moon.LunarSnapshot? = null,
+    val cameraAzimuthDeg: Double? = null,
+    val cameraAltitudeDeg: Double? = null,
+    val moonAngleErrorDeg: Double? = null,
+    val moonDetection: com.telezoom.camera.moon.MoonDetection = com.telezoom.camera.moon.MoonDetection.NONE,
+    val moonAutoEvActive: Boolean = false,
     val isCapturing: Boolean = false,
     val burstProgress: Float = 0f,
     val captureFlashAlpha: Float = 0f,

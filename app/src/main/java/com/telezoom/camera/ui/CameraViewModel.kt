@@ -11,6 +11,14 @@ import com.telezoom.camera.camera.CameraController
 import com.telezoom.camera.camera.MediaRepository
 import com.telezoom.camera.camera.MotionStabilizer
 import com.telezoom.camera.camera.ZoomImageProcessor
+import com.telezoom.camera.moon.LocationAndSkyProvider
+import com.telezoom.camera.moon.LunarEphemeris
+import com.telezoom.camera.moon.LunarSnapshot
+import com.telezoom.camera.moon.LunarSurfaceRenderer
+import com.telezoom.camera.moon.LunarTextureLoader
+import com.telezoom.camera.moon.MoonDetection
+import com.telezoom.camera.moon.MoonDetector
+import com.telezoom.camera.moon.ObserverLocation
 import com.telezoom.camera.zoom.HybridZoomEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -21,11 +29,14 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 class CameraViewModel(application: Application) : AndroidViewModel(application) {
 
     private val controller = CameraController(application)
     private val stabilizer = MotionStabilizer(application)
+    private val locationAndSky = LocationAndSkyProvider(application)
 
     private val _uiState = MutableStateFlow(CameraUiState())
     val uiState: StateFlow<CameraUiState> = _uiState.asStateFlow()
@@ -36,22 +47,53 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private val _radarSnapshot = MutableStateFlow<Bitmap?>(null)
     val radarSnapshot: StateFlow<Bitmap?> = _radarSnapshot.asStateFlow()
 
+    private val _lunarPreviewBitmap = MutableStateFlow<Bitmap?>(null)
+    val lunarPreviewBitmap: StateFlow<Bitmap?> = _lunarPreviewBitmap.asStateFlow()
+
     private val _gyroOffset = MutableStateFlow(0f to 0f)
     val gyroOffset: StateFlow<Pair<Float, Float>> = _gyroOffset.asStateFlow()
+
+    private var currentLocation: ObserverLocation = locationAndSky.fallbackLocation()
+    private var preMoonExposureIndex: Int? = null
+    private var lastRenderedPhaseKey: String? = null
 
     private var countdownJob: Job? = null
     private var toastJob: Job? = null
     private var focusClearJob: Job? = null
+    private var ephemerisJob: Job? = null
     private var lastRadarCaptureMs = 0L
+    private var isAnalyzingFrame = false
 
-    fun onPermissionsUpdated(cameraGranted: Boolean, audioGranted: Boolean) {
+    init {
+        refreshLunarEphemeris()
+    }
+
+    fun onPermissionsUpdated(
+        cameraGranted: Boolean,
+        audioGranted: Boolean,
+        locationGranted: Boolean
+    ) {
+        val locationJustGranted = locationGranted && !_uiState.value.hasLocationPermission
         _uiState.update {
             it.copy(
                 hasCameraPermission = cameraGranted,
-                hasAudioPermission = audioGranted
+                hasAudioPermission = audioGranted,
+                hasLocationPermission = locationGranted
             )
         }
         if (cameraGranted) refreshGallery()
+        if (locationGranted) {
+            locationAndSky.resolveBestLocation { loc ->
+                currentLocation = loc
+                refreshLunarEphemeris()
+            }
+            if (locationJustGranted) {
+                showToast("Location enabled for Moon ephemeris")
+            }
+        } else {
+            currentLocation = locationAndSky.fallbackLocation()
+            refreshLunarEphemeris()
+        }
     }
 
     fun startSensors() {
@@ -70,11 +112,77 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
         )
+        locationAndSky.startCompass { pointing ->
+            val lunar = _uiState.value.lunarSnapshot
+            val errDeg = lunar?.let {
+                LunarEphemeris.angularSeparationDeg(
+                    alt1Deg = pointing.altitudeDeg,
+                    az1Deg = pointing.azimuthDeg,
+                    alt2Deg = it.altitudeDeg,
+                    az2Deg = it.azimuthDeg
+                )
+            }
+            _uiState.update {
+                it.copy(
+                    cameraAzimuthDeg = pointing.azimuthDeg,
+                    cameraAltitudeDeg = pointing.altitudeDeg,
+                    moonAngleErrorDeg = errDeg
+                )
+            }
+        }
+        ephemerisJob?.cancel()
+        ephemerisJob = viewModelScope.launch {
+            while (true) {
+                refreshLunarEphemeris()
+                delay(30_000L)
+            }
+        }
     }
 
     fun stopSensors() {
         stabilizer.stop()
+        locationAndSky.stopCompass()
+        locationAndSky.stopLocationUpdates()
+        ephemerisJob?.cancel()
+        ephemerisJob = null
         _gyroOffset.value = 0f to 0f
+    }
+
+    private fun refreshLunarEphemeris() {
+        val loc = currentLocation
+        val snap = LunarEphemeris.compute(
+            epochMillis = System.currentTimeMillis(),
+            latitudeDeg = loc.latitudeDeg,
+            longitudeDeg = loc.longitudeDeg,
+            isLocationExact = loc.isExact
+        )
+        val errDeg = _uiState.value.cameraAltitudeDeg?.let { alt ->
+            _uiState.value.cameraAzimuthDeg?.let { az ->
+                LunarEphemeris.angularSeparationDeg(alt, az, snap.altitudeDeg, snap.azimuthDeg)
+            }
+        }
+        _uiState.update { it.copy(lunarSnapshot = snap, moonAngleErrorDeg = errDeg) }
+
+        val phaseKey = "${snap.phaseAngleDeg.roundToInt()}_${Math.toDegrees(snap.brightLimbScreenAngleRad).roundToInt() / 4}"
+        if (phaseKey != lastRenderedPhaseKey) {
+            lastRenderedPhaseKey = phaseKey
+            renderPreviewMoonDisc(snap)
+        }
+    }
+
+    private fun renderPreviewMoonDisc(snapshot: LunarSnapshot) {
+        viewModelScope.launch(Dispatchers.Default) {
+            val size = 320
+            val textures = LunarTextureLoader.getTextures(getApplication())
+            val pixels = LunarSurfaceRenderer.renderLunarDisc(
+                snapshot = snapshot,
+                sizePx = size,
+                includeEarthshine = true,
+                textures = textures
+            )
+            val bmp = Bitmap.createBitmap(pixels, size, size, Bitmap.Config.ARGB_8888)
+            _lunarPreviewBitmap.value = bmp
+        }
     }
 
     fun bindCamera(lifecycleOwner: LifecycleOwner, previewView: PreviewView) {
@@ -127,6 +235,152 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    /**
+     * Periodically inspects a downscaled viewfinder snapshot when zoomed >= 8x or Moon mode is active
+     * to detect a bright lunar disc and automatically lower exposure so crater detail isn't blown out.
+     */
+    fun analyzeLiveFrame(previewView: PreviewView) {
+        val state = _uiState.value
+        val shouldScan = state.isCameraReady &&
+            state.captureMode == CaptureMode.PHOTO &&
+            !state.isCapturing &&
+            !state.isRecording &&
+            state.lensFacing == CameraSelector.LENS_FACING_BACK &&
+            (state.moonModeEnabled || (state.autoMoonDetect && state.zoomPlan.targetZoom >= 8f))
+
+        if (!shouldScan) {
+            if (state.moonDetection.detected || state.moonAutoEvActive) {
+                restoreAutoExposureIfNeeded()
+                _uiState.update { it.copy(moonDetection = MoonDetection.NONE) }
+            }
+            return
+        }
+
+        if (isAnalyzingFrame) return
+        val rawBmp = try {
+            previewView.bitmap
+        } catch (_: Exception) {
+            null
+        } ?: return
+
+        isAnalyzingFrame = true
+        val angleErr = state.moonAngleErrorDeg
+        val aboveHorizon = state.lunarSnapshot?.isAboveHorizon
+        val zoom = state.zoomPlan.targetZoom
+
+        viewModelScope.launch(Dispatchers.Default) {
+            try {
+                val w = 96
+                val h = ((rawBmp.height.toFloat() / rawBmp.width.coerceAtLeast(1)) * w)
+                    .roundToInt().coerceIn(64, 160)
+                val small = Bitmap.createScaledBitmap(rawBmp, w, h, true)
+                rawBmp.recycle()
+                val pixels = IntArray(w * h)
+                small.getPixels(pixels, 0, w, 0, 0, w, h)
+                small.recycle()
+
+                val detection = MoonDetector.detect(
+                    pixels = pixels,
+                    width = w,
+                    height = h,
+                    ephemerisAngleErrorDeg = angleErr,
+                    moonAboveHorizon = aboveHorizon,
+                    totalZoom = zoom
+                )
+
+                withContext(Dispatchers.Main) {
+                    handleMoonDetectionUpdate(detection)
+                }
+            } catch (_: Exception) {
+                // Skip transient frame read errors.
+            } finally {
+                isAnalyzingFrame = false
+            }
+        }
+    }
+
+    private fun handleMoonDetectionUpdate(detection: MoonDetection) {
+        val state = _uiState.value
+        val wasDetected = state.moonDetection.detected
+        _uiState.update { it.copy(moonDetection = detection) }
+
+        if (detection.detected && !wasDetected) {
+            val snap = state.lunarSnapshot
+            val hint = if (snap != null) " • ${snap.phaseName} ${snap.illuminationPercent}%" else ""
+            showToast("Moon detected$hint")
+        }
+
+        if (state.autoMoonEv && detection.detected && state.zoomPlan.targetZoom >= 10f) {
+            if (detection.isOverexposed || preMoonExposureIndex == null) {
+                if (preMoonExposureIndex == null) {
+                    preMoonExposureIndex = state.exposureIndex
+                }
+                val lunarEv = (state.minExposureIndex * 0.7f).roundToInt().coerceAtMost(-1)
+                    .coerceIn(state.minExposureIndex, state.maxExposureIndex)
+                if (state.exposureIndex > lunarEv) {
+                    controller.setExposureIndex(lunarEv)
+                    _uiState.update { it.copy(exposureIndex = lunarEv, moonAutoEvActive = true) }
+                }
+            }
+        } else if (!detection.detected && state.moonAutoEvActive) {
+            restoreAutoExposureIfNeeded()
+        }
+    }
+
+    private fun restoreAutoExposureIfNeeded() {
+        val savedEv = preMoonExposureIndex ?: return
+        preMoonExposureIndex = null
+        val state = _uiState.value
+        val clamped = savedEv.coerceIn(state.minExposureIndex, state.maxExposureIndex)
+        controller.setExposureIndex(clamped)
+        _uiState.update { it.copy(exposureIndex = clamped, moonAutoEvActive = false) }
+    }
+
+    fun toggleMoonMode(previewView: PreviewView? = null) {
+        val next = !_uiState.value.moonModeEnabled
+        _uiState.update { it.copy(moonModeEnabled = next) }
+        if (next) {
+            if (_uiState.value.zoomPlan.targetZoom < 25f) {
+                setZoom(30f, previewView)
+            }
+            if (!_uiState.value.zoomLockEnabled) {
+                _uiState.update { it.copy(zoomLockEnabled = true) }
+            }
+            val snap = _uiState.value.lunarSnapshot
+            if (snap != null) {
+                val compass = LunarEphemeris.compassLabel(snap.azimuthDeg)
+                val msg = if (snap.isAboveHorizon) {
+                    "Moon Mode • ${snap.phaseName} ${snap.illuminationPercent}% ($compass ${snap.altitudeDeg.roundToInt()}°)"
+                } else {
+                    "Moon Mode • Moon below horizon (${snap.phaseName})"
+                }
+                showToast(msg)
+            } else {
+                showToast("Moon Mode ON • Aim at Moon")
+            }
+        } else {
+            restoreAutoExposureIfNeeded()
+            _uiState.update { it.copy(moonDetection = MoonDetection.NONE) }
+            showToast("Moon Mode OFF")
+        }
+    }
+
+    fun toggleMoonDetailMode() {
+        val next = if (_uiState.value.moonDetailMode == MoonDetailMode.ASTRO_FUSION) {
+            MoonDetailMode.REAL_STACK
+        } else {
+            MoonDetailMode.ASTRO_FUSION
+        }
+        _uiState.update { it.copy(moonDetailMode = next) }
+        showToast(
+            if (next == MoonDetailMode.ASTRO_FUSION) {
+                "Moon Astro Detail ON (GPS & time matched)"
+            } else {
+                "Moon Real Stack ON (pure sensor burst)"
+            }
+        )
+    }
+
     fun setZoom(targetZoom: Float, previewView: PreviewView? = null) {
         val state = _uiState.value
         if (previewView != null && state.zoomPlan.digitalMultiplier <= 1.05f && targetZoom > state.hwMaxZoom) {
@@ -141,6 +395,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         )
         controller.setHardwareZoomRatio(plan.hardwareZoomRatio)
         _uiState.update { it.copy(zoomPlan = plan) }
+        if (targetZoom < 8f && state.moonAutoEvActive) {
+            restoreAutoExposureIfNeeded()
+        }
         if (previewView != null && plan.digitalMultiplier <= 1.05f && plan.targetZoom >= 10f) {
             captureRadarSnapshot(previewView, force = false)
         }
@@ -231,10 +488,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setExposureIndex(index: Int) {
+        preMoonExposureIndex = null
         val state = _uiState.value
         val clamped = index.coerceIn(state.minExposureIndex, state.maxExposureIndex)
         controller.setExposureIndex(clamped)
-        _uiState.update { it.copy(exposureIndex = clamped) }
+        _uiState.update { it.copy(exposureIndex = clamped, moonAutoEvActive = false) }
     }
 
     fun toggleZoomLock() {
@@ -288,6 +546,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun flipLens(lifecycleOwner: LifecycleOwner, previewView: PreviewView) {
         if (_uiState.value.isRecording || _uiState.value.isCapturing) return
+        restoreAutoExposureIfNeeded()
         val nextLens = if (_uiState.value.lensFacing == CameraSelector.LENS_FACING_BACK) {
             CameraSelector.LENS_FACING_FRONT
         } else {
@@ -298,6 +557,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             it.copy(
                 lensFacing = nextLens,
                 exposureIndex = 0,
+                moonModeEnabled = false,
+                moonDetection = MoonDetection.NONE,
                 zoomPlan = HybridZoomEngine.computePlan(1f, 1f, 1f)
             )
         }
@@ -363,12 +624,21 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun executePhotoCapture() {
         val snapshot = _uiState.value
-        val useBurst = snapshot.enhanceMode == EnhanceMode.SUPER_RES &&
+        val isMoonCapture = snapshot.lensFacing == CameraSelector.LENS_FACING_BACK &&
+            (snapshot.moonModeEnabled || (snapshot.moonDetection.detected && snapshot.zoomPlan.targetZoom >= 10f))
+
+        val useBurst = !isMoonCapture &&
+            snapshot.enhanceMode == EnhanceMode.SUPER_RES &&
             snapshot.zoomPlan.digitalMultiplier > 1.15f &&
             snapshot.flashOption != FlashOption.ON
-        val frameCount = if (useBurst) 3 else 1
 
-        _uiState.update { it.copy(isCapturing = true, burstProgress = 0.08f) }
+        val frameCount = when {
+            isMoonCapture -> 5
+            useBurst -> 3
+            else -> 1
+        }
+
+        _uiState.update { it.copy(isCapturing = true, burstProgress = 0.06f) }
 
         viewModelScope.launch {
             try {
@@ -387,21 +657,51 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 }
 
                 val saved = withContext(Dispatchers.Default) {
-                    ZoomImageProcessor.processAndSave(
-                        context = getApplication(),
-                        jpegFrames = frames,
-                        cropRegion = snapshot.zoomPlan.cropInHardwareFrame,
-                        targetZoom = snapshot.zoomPlan.targetZoom,
-                        digitalMultiplier = snapshot.zoomPlan.digitalMultiplier,
-                        sharpenPreference = snapshot.sharpenStrength,
-                        saveOriginalWide = snapshot.saveOriginalWide,
-                        isFrontCamera = snapshot.lensFacing == CameraSelector.LENS_FACING_FRONT
-                    )
+                    if (isMoonCapture) {
+                        val freshLunar = LunarEphemeris.compute(
+                            epochMillis = System.currentTimeMillis(),
+                            latitudeDeg = currentLocation.latitudeDeg,
+                            longitudeDeg = currentLocation.longitudeDeg,
+                            isLocationExact = currentLocation.isExact
+                        )
+                        ZoomImageProcessor.processAndSaveMoon(
+                            context = getApplication(),
+                            jpegFrames = frames,
+                            cropRegion = snapshot.zoomPlan.cropInHardwareFrame,
+                            targetZoom = snapshot.zoomPlan.targetZoom,
+                            sharpenPreference = snapshot.sharpenStrength,
+                            lunarSnapshot = freshLunar,
+                            fallbackDetection = snapshot.moonDetection,
+                            useAstroFusion = snapshot.moonDetailMode == MoonDetailMode.ASTRO_FUSION,
+                            saveOriginalWide = snapshot.saveOriginalWide,
+                            isFrontCamera = false
+                        )
+                    } else {
+                        ZoomImageProcessor.processAndSave(
+                            context = getApplication(),
+                            jpegFrames = frames,
+                            cropRegion = snapshot.zoomPlan.cropInHardwareFrame,
+                            targetZoom = snapshot.zoomPlan.targetZoom,
+                            digitalMultiplier = snapshot.zoomPlan.digitalMultiplier,
+                            sharpenPreference = snapshot.sharpenStrength,
+                            saveOriginalWide = snapshot.saveOriginalWide,
+                            isFrontCamera = snapshot.lensFacing == CameraSelector.LENS_FACING_FRONT
+                        )
+                    }
                 }
 
                 val label = HybridZoomEngine.formatZoomLabel(snapshot.zoomPlan.targetZoom)
-                val suffix = if (useBurst) " • 3-Frame SR" else ""
-                showToast("Saved $label photo$suffix")
+                val toast = when {
+                    isMoonCapture && snapshot.moonDetailMode == MoonDetailMode.ASTRO_FUSION ->
+                        "Saved $label Moon • 5-Frame Astro Detail"
+                    isMoonCapture ->
+                        "Saved $label Moon • 5-Frame Real Stack"
+                    useBurst ->
+                        "Saved $label photo • 3-Frame SR"
+                    else ->
+                        "Saved $label photo"
+                }
+                showToast(toast)
                 refreshGallery(selectNewest = saved.uri.toString())
             } catch (e: Exception) {
                 showToast("Capture failed: ${e.localizedMessage ?: "error"}")
@@ -471,7 +771,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         showHorizonLevel: Boolean? = null,
         hapticsEnabled: Boolean? = null,
         saveOriginalWide: Boolean? = null,
-        sharpenStrength: Float? = null
+        sharpenStrength: Float? = null,
+        autoMoonDetect: Boolean? = null,
+        autoMoonEv: Boolean? = null,
+        moonDetailMode: MoonDetailMode? = null
     ) {
         _uiState.update {
             it.copy(
@@ -479,7 +782,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 showHorizonLevel = showHorizonLevel ?: it.showHorizonLevel,
                 hapticsEnabled = hapticsEnabled ?: it.hapticsEnabled,
                 saveOriginalWide = saveOriginalWide ?: it.saveOriginalWide,
-                sharpenStrength = sharpenStrength ?: it.sharpenStrength
+                sharpenStrength = sharpenStrength ?: it.sharpenStrength,
+                autoMoonDetect = autoMoonDetect ?: it.autoMoonDetect,
+                autoMoonEv = autoMoonEv ?: it.autoMoonEv,
+                moonDetailMode = moonDetailMode ?: it.moonDetailMode
             )
         }
     }
@@ -488,7 +794,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(statusToast = message) }
         toastJob?.cancel()
         toastJob = viewModelScope.launch {
-            delay(2000L)
+            delay(2200L)
             _uiState.update { if (it.statusToast == message) it.copy(statusToast = null) else it }
         }
     }

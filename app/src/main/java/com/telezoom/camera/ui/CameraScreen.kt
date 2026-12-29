@@ -40,6 +40,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Cameraswitch
+import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.FlashAuto
 import androidx.compose.material.icons.rounded.FlashOff
 import androidx.compose.material.icons.rounded.FlashOn
@@ -97,12 +98,15 @@ import com.telezoom.camera.ui.components.CompositionGridOverlay
 import com.telezoom.camera.ui.components.FocusReticleOverlay
 import com.telezoom.camera.ui.components.GalleryViewer
 import com.telezoom.camera.ui.components.HorizonLevelOverlay
+import com.telezoom.camera.ui.components.LiveMoonOverlay
+import com.telezoom.camera.ui.components.MoonPointerPill
 import com.telezoom.camera.ui.components.SettingsSheet
 import com.telezoom.camera.ui.components.ZoomRadar
 import com.telezoom.camera.ui.components.ZoomRuler
 import com.telezoom.camera.ui.theme.OpticColors
 import com.telezoom.camera.zoom.HybridZoomEngine
 import com.telezoom.camera.zoom.ZoomTier
+import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.abs
 
@@ -115,6 +119,7 @@ fun CameraScreen(viewModel: CameraViewModel) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val latestThumbnail by viewModel.latestThumbnail.collectAsStateWithLifecycle()
     val radarSnapshot by viewModel.radarSnapshot.collectAsStateWithLifecycle()
+    val lunarPreviewBitmap by viewModel.lunarPreviewBitmap.collectAsStateWithLifecycle()
     val gyroOffset by viewModel.gyroOffset.collectAsStateWithLifecycle()
 
     val previewView = remember {
@@ -132,11 +137,17 @@ fun CameraScreen(viewModel: CameraViewModel) {
         buildList {
             add(Manifest.permission.CAMERA)
             add(Manifest.permission.RECORD_AUDIO)
+            add(Manifest.permission.ACCESS_COARSE_LOCATION)
+            add(Manifest.permission.ACCESS_FINE_LOCATION)
             if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
                 add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
             }
         }.toTypedArray()
     }
+
+    fun hasLocationPermission(): Boolean =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -145,27 +156,32 @@ fun CameraScreen(viewModel: CameraViewModel) {
             ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
         val audOk = grants[Manifest.permission.RECORD_AUDIO] == true ||
             ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        viewModel.onPermissionsUpdated(camOk, audOk)
+        val locOk = grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true ||
+            hasLocationPermission()
+        viewModel.onPermissionsUpdated(camOk, audOk, locOk)
     }
 
     // Check current permissions on launch and request camera access right away.
     LaunchedEffect(Unit) {
         val camOk = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
         val audOk = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        viewModel.onPermissionsUpdated(camOk, audOk)
+        val locOk = hasLocationPermission()
+        viewModel.onPermissionsUpdated(camOk, audOk, locOk)
         if (!camOk) {
             permissionLauncher.launch(permissionsToRequest)
         }
     }
 
-    // Start/stop motion stabilizer with lifecycle.
+    // Start/stop motion stabilizer & sky compass with lifecycle.
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
                     val camOk = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
                     val audOk = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-                    viewModel.onPermissionsUpdated(camOk, audOk)
+                    val locOk = hasLocationPermission()
+                    viewModel.onPermissionsUpdated(camOk, audOk, locOk)
                     viewModel.startSensors()
                 }
                 Lifecycle.Event.ON_PAUSE -> viewModel.stopSensors()
@@ -182,6 +198,16 @@ fun CameraScreen(viewModel: CameraViewModel) {
     LaunchedEffect(state.hasCameraPermission) {
         if (state.hasCameraPermission) {
             viewModel.bindCamera(lifecycleOwner, previewView)
+        }
+    }
+
+    // Lightweight periodic viewfinder frame scan for real-time Moon detection & auto-EV metering.
+    LaunchedEffect(state.isCameraReady) {
+        if (state.isCameraReady) {
+            while (true) {
+                viewModel.analyzeLiveFrame(previewView)
+                delay(420L)
+            }
         }
     }
 
@@ -311,6 +337,16 @@ fun CameraScreen(viewModel: CameraViewModel) {
 
             CompositionGridOverlay(gridOption = state.gridOption)
 
+            LiveMoonOverlay(
+                detection = state.moonDetection,
+                moonPreviewBitmap = lunarPreviewBitmap,
+                showAstroPreview = state.moonDetailMode == MoonDetailMode.ASTRO_FUSION,
+                viewportSize = viewportSize,
+                digitalMultiplier = plan.digitalMultiplier,
+                translationX = tx,
+                translationY = ty
+            )
+
             if (state.showHorizonLevel) {
                 HorizonLevelOverlay(
                     angleDegrees = state.levelAngleDegrees,
@@ -360,12 +396,43 @@ fun CameraScreen(viewModel: CameraViewModel) {
             onCycleGrid = { viewModel.cycleGrid() },
             onCycleTimer = { viewModel.cycleTimer() },
             onToggleEnhance = { viewModel.toggleEnhanceMode() },
+            onToggleMoon = {
+                if (!state.hasLocationPermission && !state.moonModeEnabled) {
+                    permissionLauncher.launch(permissionsToRequest)
+                }
+                viewModel.toggleMoonMode(previewView)
+            },
             onOpenSettings = { viewModel.setSettingsSheetVisible(true) },
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
                 .padding(horizontal = 12.dp, vertical = 10.dp)
         )
+
+        val showMoonHud = state.moonModeEnabled || (state.moonDetection.detected && state.zoomPlan.targetZoom >= 10f)
+
+        // Location & time-aware Moon finder / lock HUD pill.
+        AnimatedVisibility(
+            visible = showMoonHud && !state.isRecording,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 64.dp, start = 12.dp, end = 12.dp)
+        ) {
+            MoonPointerPill(
+                lunarSnapshot = state.lunarSnapshot,
+                moonPreviewBitmap = lunarPreviewBitmap,
+                detection = state.moonDetection,
+                cameraAzimuthDeg = state.cameraAzimuthDeg,
+                cameraAltitudeDeg = state.cameraAltitudeDeg,
+                angleErrorDeg = state.moonAngleErrorDeg,
+                moonDetailMode = state.moonDetailMode,
+                autoEvActive = state.moonAutoEvActive,
+                onToggleDetailMode = { viewModel.toggleMoonDetailMode() }
+            )
+        }
 
         // Recording indicator pill when shooting video.
         AnimatedVisibility(
@@ -409,7 +476,7 @@ fun CameraScreen(viewModel: CameraViewModel) {
             modifier = Modifier
                 .align(Alignment.TopEnd)
                 .statusBarsPadding()
-                .padding(top = 68.dp, end = 12.dp)
+                .padding(top = if (showMoonHud && !state.isRecording) 122.dp else 68.dp, end = 12.dp)
         ) {
             ZoomRadar(
                 snapshot = radarSnapshot,
@@ -438,7 +505,11 @@ fun CameraScreen(viewModel: CameraViewModel) {
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
-                .padding(top = if (state.isRecording) 104.dp else 68.dp)
+                .padding(top = when {
+                    showMoonHud && !state.isRecording -> 122.dp
+                    state.isRecording -> 104.dp
+                    else -> 68.dp
+                })
         ) {
             state.statusToast?.let { msg ->
                 Text(
@@ -550,7 +621,10 @@ fun CameraScreen(viewModel: CameraViewModel) {
                 onToggleLevel = { viewModel.updateSettings(showHorizonLevel = it) },
                 onToggleHaptics = { viewModel.updateSettings(hapticsEnabled = it) },
                 onToggleSaveWide = { viewModel.updateSettings(saveOriginalWide = it) },
-                onSharpenChange = { viewModel.updateSettings(sharpenStrength = it) }
+                onSharpenChange = { viewModel.updateSettings(sharpenStrength = it) },
+                onToggleAutoMoonDetect = { viewModel.updateSettings(autoMoonDetect = it) },
+                onToggleAutoMoonEv = { viewModel.updateSettings(autoMoonEv = it) },
+                onToggleMoonDetailMode = { viewModel.toggleMoonDetailMode() }
             )
         }
 
@@ -573,6 +647,7 @@ private fun TopInstrumentBar(
     onCycleGrid: () -> Unit,
     onCycleTimer: () -> Unit,
     onToggleEnhance: () -> Unit,
+    onToggleMoon: () -> Unit,
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -611,6 +686,41 @@ private fun TopInstrumentBar(
             Icon(icon, contentDescription = "Shutter timer", tint = tint, modifier = Modifier.size(20.dp))
         }
 
+        // Moon Mode toggle pill (location & time-aware lunar zoom).
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(14.dp))
+                .background(
+                    when {
+                        state.moonDetection.detected -> OpticColors.OpticalEmerald.copy(alpha = 0.22f)
+                        state.moonModeEnabled -> OpticColors.ExtremeAmber.copy(alpha = 0.22f)
+                        else -> Color.White.copy(alpha = 0.08f)
+                    }
+                )
+                .clickable(onClick = onToggleMoon)
+                .padding(horizontal = 8.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            val moonTint = when {
+                state.moonDetection.detected -> OpticColors.OpticalEmerald
+                state.moonModeEnabled -> OpticColors.ExtremeAmber
+                else -> OpticColors.TextSecondary
+            }
+            Icon(
+                imageVector = Icons.Rounded.DarkMode,
+                contentDescription = "Moon Zoom mode",
+                tint = moonTint,
+                modifier = Modifier.size(13.dp)
+            )
+            Text(
+                text = "MOON",
+                color = moonTint,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
+
         Row(
             modifier = Modifier
                 .clip(RoundedCornerShape(14.dp))
@@ -619,7 +729,7 @@ private fun TopInstrumentBar(
                     else Color.White.copy(alpha = 0.08f)
                 )
                 .clickable(onClick = onToggleEnhance)
-                .padding(horizontal = 9.dp, vertical = 5.dp),
+                .padding(horizontal = 8.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(3.dp)
         ) {
@@ -632,7 +742,7 @@ private fun TopInstrumentBar(
             Text(
                 text = state.enhanceMode.badge,
                 color = if (state.enhanceMode == EnhanceMode.SUPER_RES) OpticColors.HybridCyan else OpticColors.TextSecondary,
-                fontSize = 11.sp,
+                fontSize = 10.sp,
                 fontWeight = FontWeight.Bold
             )
         }

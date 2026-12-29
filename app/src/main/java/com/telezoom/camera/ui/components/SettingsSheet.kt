@@ -27,9 +27,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.telezoom.camera.moon.LunarEphemeris
 import com.telezoom.camera.ui.CameraUiState
+import com.telezoom.camera.ui.MoonDetailMode
 import com.telezoom.camera.ui.theme.OpticColors
 import com.telezoom.camera.zoom.HybridZoomEngine
+import java.util.Locale
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -41,7 +44,10 @@ fun SettingsSheet(
     onToggleLevel: (Boolean) -> Unit,
     onToggleHaptics: (Boolean) -> Unit,
     onToggleSaveWide: (Boolean) -> Unit,
-    onSharpenChange: (Float) -> Unit
+    onSharpenChange: (Float) -> Unit,
+    onToggleAutoMoonDetect: (Boolean) -> Unit,
+    onToggleAutoMoonEv: (Boolean) -> Unit,
+    onToggleMoonDetailMode: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
@@ -91,12 +97,82 @@ fun SettingsSheet(
                 }
                 Spacer(Modifier.height(2.dp))
                 Text(
-                    text = "Up to ${HybridZoomEngine.formatZoomLabel(state.hwMaxZoom)} uses your phone's real optical & ISP zoom. Above ${HybridZoomEngine.formatZoomLabel(state.hwMaxZoom)} up to 100×, the app applies live GPU crop preview, gyro-assisted Zoom Lock, multi-step progressive upscaling, and optional 3-frame burst noise averaging.",
+                    text = "Up to ${HybridZoomEngine.formatZoomLabel(state.hwMaxZoom)} uses your phone's real optical & ISP zoom. Above ${HybridZoomEngine.formatZoomLabel(state.hwMaxZoom)} up to 100×, the app applies live GPU crop preview, gyro-assisted Zoom Lock, multi-step progressive upscaling, and optional multi-frame noise averaging.",
                     fontSize = 12.sp,
                     lineHeight = 16.5.sp,
                     color = OpticColors.TextSecondary
                 )
             }
+
+            // Live location- and time-aware lunar ephemeris card.
+            state.lunarSnapshot?.let { lunar ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(OpticColors.SurfaceElevated, RoundedCornerShape(14.dp))
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = if (lunar.isLocationExact) "LUNAR EPHEMERIS (GPS + UTC)" else "LUNAR EPHEMERIS (TIMEZONE EST.)",
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.8.sp,
+                        color = OpticColors.HybridCyan
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        TelemetryStat("Phase", "${lunar.illuminationPercent}%")
+                        TelemetryStat("Altitude", String.format(Locale.US, "%.0f°", lunar.altitudeDeg))
+                        TelemetryStat(
+                            "Bearing",
+                            "${LunarEphemeris.compassLabel(lunar.azimuthDeg)} ${lunar.azimuthDeg.roundToInt()}°"
+                        )
+                    }
+                    Text(
+                        text = String.format(
+                            Locale.US,
+                            "%s • Distance %,.0f km • Size %.1f′ • %.2f°, %.2f°",
+                            lunar.phaseName,
+                            lunar.distanceKm,
+                            lunar.angularDiameterArcmin,
+                            lunar.latitudeDeg,
+                            lunar.longitudeDeg
+                        ),
+                        fontSize = 11.5.sp,
+                        color = OpticColors.TextSecondary
+                    )
+                    Text(
+                        text = "REAL Stack enhances only your camera's 5-frame aligned burst pixels. ASTRO Detail projects public-domain NASA/Goddard SVS LRO/LOLA lunar maps (ASU LROC) lit & tilted for your exact GPS location and UTC time onto the detected orb. No NASA endorsement implied.",
+                        fontSize = 11.5.sp,
+                        lineHeight = 16.sp,
+                        color = OpticColors.TextSecondary
+                    )
+                }
+            }
+
+            HorizontalDivider(color = OpticColors.Hairline)
+
+            SettingSwitchRow(
+                title = "Auto Moon Detection",
+                subtitle = "Detect bright lunar orb above 8× using sky contrast + compass",
+                checked = state.autoMoonDetect,
+                onCheckedChange = onToggleAutoMoonDetect
+            )
+            SettingSwitchRow(
+                title = "Auto Moon Exposure (EV)",
+                subtitle = "Lower exposure when locked onto the Moon to prevent white blowout",
+                checked = state.autoMoonEv,
+                onCheckedChange = onToggleAutoMoonEv
+            )
+            SettingSwitchRow(
+                title = "Astro Detail Fusion",
+                subtitle = "Use location- & time-matched lunar relief detail (${state.moonDetailMode.badge})",
+                checked = state.moonDetailMode == MoonDetailMode.ASTRO_FUSION,
+                onCheckedChange = { onToggleMoonDetailMode() }
+            )
 
             HorizontalDivider(color = OpticColors.Hairline)
 
