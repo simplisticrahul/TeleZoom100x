@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -24,16 +23,13 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -97,7 +93,7 @@ fun MoonPointerPill(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        // Real-time phase thumbnail rendered from LunarSurfaceRenderer.
+        // Real-time phase icon strictly inside the HUD pill (never pasted over the viewfinder).
         Box(
             modifier = Modifier
                 .size(28.dp)
@@ -106,7 +102,7 @@ fun MoonPointerPill(
                 .border(0.8.dp, accent.copy(alpha = 0.5f), CircleShape),
             contentAlignment = Alignment.Center
         ) {
-            if (moonPreviewBitmap != null) {
+            if (moonPreviewBitmap != null && !moonPreviewBitmap.isRecycled) {
                 Image(
                     bitmap = moonPreviewBitmap.asImageBitmap(),
                     contentDescription = "Current moon phase",
@@ -147,7 +143,7 @@ fun MoonPointerPill(
             )
         }
 
-        // Transparent one-tap switch between REAL sensor stack and ASTRO detail fusion.
+        // One-tap switch between pure REAL sensor stack and photographic ASTRO detail enhancement.
         Row(
             modifier = Modifier
                 .clip(RoundedCornerShape(12.dp))
@@ -180,15 +176,15 @@ fun MoonPointerPill(
 }
 
 /**
- * Tracks the detected moon orb in live screen coordinates (applying the same digital zoom
- * scale & pan offset as the PreviewView). When ASTRO mode is active, blends a soft,
- * ephemeris-accurate lunar surface preview right inside the detected orb.
+ * Clean optical lock brackets tracking the real detected Moon in the live viewfinder.
+ * Intentionally does NOT paste an opaque overlay bitmap over the live camera preview —
+ * real auto-EV brings out the live Moon naturally, and enhancement runs on the captured
+ * 5-frame aligned burst photo using seamless frequency-separation detail transfer.
  */
 @Composable
 fun LiveMoonOverlay(
     detection: MoonDetection,
-    moonPreviewBitmap: Bitmap?,
-    showAstroPreview: Boolean,
+    showAstroBadge: Boolean,
     viewportSize: IntSize,
     digitalMultiplier: Float,
     translationX: Float,
@@ -199,61 +195,40 @@ fun LiveMoonOverlay(
 
     val w = viewportSize.width.toFloat()
     val h = viewportSize.height.toFloat()
-    // Map normalized coords from unscaled PreviewView space into zoomed/panned screen space.
     val rawX = detection.centerX * w
     val rawY = detection.centerY * h
     val screenX = (rawX - w * 0.5f) * digitalMultiplier + w * 0.5f + translationX
     val screenY = (rawY - h * 0.5f) * digitalMultiplier + h * 0.5f + translationY
     val screenRadiusPx = (detection.radiusNorm * min(w, h) * digitalMultiplier)
-        .coerceIn(24f, min(w, h) * 0.46f)
+        .coerceIn(26f, min(w, h) * 0.46f)
 
-    // LunarSurfaceRenderer paints the disc at 0.47 of the bitmap side.
-    val discBoxPx = (screenRadiusPx / 0.47f)
-    val density = LocalDensity.current
+    Canvas(modifier = modifier.fillMaxSize()) {
+        val r = screenRadiusPx * 1.18f
+        val corner = (r * 0.30f).coerceIn(14.dp.toPx(), 40.dp.toPx())
+        val color = if (showAstroBadge) OpticColors.HybridCyan else OpticColors.OpticalEmerald
+        val stroke = 2.dp.toPx()
 
-    Box(modifier = modifier.fillMaxSize()) {
-        if (showAstroPreview && moonPreviewBitmap != null) {
-            val boxDp = with(density) { discBoxPx.toDp() }
-            Image(
-                bitmap = moonPreviewBitmap.asImageBitmap(),
-                contentDescription = "Live ephemeris-matched lunar detail preview",
-                contentScale = ContentScale.Fit,
-                modifier = Modifier
-                    .size(boxDp)
-                    .offset {
-                        IntOffset(
-                            x = (screenX - discBoxPx * 0.5f).roundToInt(),
-                            y = (screenY - discBoxPx * 0.5f).roundToInt()
-                        )
-                    }
-                    .alpha(0.72f)
-            )
-        }
+        val left = screenX - r
+        val right = screenX + r
+        val top = screenY - r
+        val bottom = screenY + r
 
-        // Crisp optical lock brackets around the detected moon.
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val r = screenRadiusPx * 1.18f
-            val corner = (r * 0.34f).coerceIn(14.dp.toPx(), 42.dp.toPx())
-            val color = if (showAstroPreview) OpticColors.HybridCyan else OpticColors.OpticalEmerald
-            val stroke = 2.dp.toPx()
+        // Subtle outer tracking halo ring so lock feels like flagship camera optics.
+        drawCircle(
+            color = color.copy(alpha = 0.20f),
+            radius = r,
+            center = Offset(screenX, screenY),
+            style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.dp.toPx())
+        )
 
-            val left = screenX - r
-            val right = screenX + r
-            val top = screenY - r
-            val bottom = screenY + r
-
-            // Top-left
-            drawLine(color, Offset(left, top), Offset(left + corner, top), stroke, StrokeCap.Round)
-            drawLine(color, Offset(left, top), Offset(left, top + corner), stroke, StrokeCap.Round)
-            // Top-right
-            drawLine(color, Offset(right, top), Offset(right - corner, top), stroke, StrokeCap.Round)
-            drawLine(color, Offset(right, top), Offset(right, top + corner), stroke, StrokeCap.Round)
-            // Bottom-left
-            drawLine(color, Offset(left, bottom), Offset(left + corner, bottom), stroke, StrokeCap.Round)
-            drawLine(color, Offset(left, bottom), Offset(left, bottom - corner), stroke, StrokeCap.Round)
-            // Bottom-right
-            drawLine(color, Offset(right, bottom), Offset(right - corner, bottom), stroke, StrokeCap.Round)
-            drawLine(color, Offset(right, bottom), Offset(right, bottom - corner), stroke, StrokeCap.Round)
-        }
+        // Corner brackets.
+        drawLine(color, Offset(left, top), Offset(left + corner, top), stroke, StrokeCap.Round)
+        drawLine(color, Offset(left, top), Offset(left, top + corner), stroke, StrokeCap.Round)
+        drawLine(color, Offset(right, top), Offset(right - corner, top), stroke, StrokeCap.Round)
+        drawLine(color, Offset(right, top), Offset(right, top + corner), stroke, StrokeCap.Round)
+        drawLine(color, Offset(left, bottom), Offset(left + corner, bottom), stroke, StrokeCap.Round)
+        drawLine(color, Offset(left, bottom), Offset(left, bottom - corner), stroke, StrokeCap.Round)
+        drawLine(color, Offset(right, bottom), Offset(right - corner, bottom), stroke, StrokeCap.Round)
+        drawLine(color, Offset(right, bottom), Offset(right, bottom - corner), stroke, StrokeCap.Round)
     }
 }

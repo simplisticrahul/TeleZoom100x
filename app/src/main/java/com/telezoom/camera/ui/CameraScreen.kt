@@ -349,8 +349,7 @@ fun CameraScreen(viewModel: CameraViewModel) {
 
             LiveMoonOverlay(
                 detection = state.moonDetection,
-                moonPreviewBitmap = lunarPreviewBitmap,
-                showAstroPreview = state.moonDetailMode == MoonDetailMode.ASTRO_FUSION,
+                showAstroBadge = state.moonDetailMode == MoonDetailMode.ASTRO_FUSION,
                 viewportSize = viewportSize,
                 digitalMultiplier = plan.digitalMultiplier,
                 translationX = tx,

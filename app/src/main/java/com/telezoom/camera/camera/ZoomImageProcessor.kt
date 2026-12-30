@@ -297,24 +297,15 @@ object ZoomImageProcessor {
 
             val shouldFuse = useAstroFusion && lunarSnapshot != null && (activeDetection.detected || fallbackDetection.detected)
             val finalPixels = if (shouldFuse) {
-                val discSize = (min(baseW, baseH) * activeDetection.radiusNorm / 0.47f)
-                    .roundToInt()
-                    .coerceIn(224, 960)
                 val textures = LunarTextureLoader.getTextures(context)
-                val astroDisc = LunarSurfaceRenderer.renderLunarDisc(
-                    snapshot = lunarSnapshot!!,
-                    sizePx = discSize,
-                    includeEarthshine = true,
-                    textures = textures
-                )
-                MoonEnhancer.fuseWithAstroDetail(
+                MoonEnhancer.autoAlignAndEnhanceMoon(
                     realEnhanced = realEnhanced,
                     width = baseW,
                     height = baseH,
                     detection = activeDetection,
-                    lunarDisc = astroDisc,
-                    discSizePx = discSize,
-                    blendWeight = 0.86f
+                    snapshot = lunarSnapshot!!,
+                    textures = textures,
+                    detailStrength = 0.78f
                 )
             } else {
                 realEnhanced

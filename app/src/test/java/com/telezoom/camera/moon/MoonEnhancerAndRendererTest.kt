@@ -32,45 +32,57 @@ class MoonEnhancerAndRendererTest {
     }
 
     @Test
-    fun astroFusionPreservesDarkSpaceAroundDetectedOrb() {
-        val w = 128
-        val h = 128
+    fun frequencySeparationPreservesDarkSkyAndGoldenTintAndClouds() {
+        val w = 160
+        val h = 160
         val raw = IntArray(w * h) { idx ->
             val x = idx % w
             val y = idx / w
-            val d = hypot((x - 64).toDouble(), (y - 64).toDouble())
-            if (d <= 32.0) (0xFF shl 24) or (220 shl 16) or (220 shl 8) or 215
-            else (0xFF shl 24) or (22 shl 16) or (22 shl 8) or 30
+            val d = hypot((x - 80).toDouble(), (y - 80).toDouble())
+            when {
+                // Dark cloud streak crossing straight across the middle of the Moon.
+                d <= 40.0 && y in 76..84 -> (0xFF shl 24) or (18 shl 16) or (20 shl 8) or 26
+                // Warm golden-tinted Moon disc.
+                d <= 40.0 -> (0xFF shl 24) or (240 shl 16) or (212 shl 8) or 165
+                // Deep twilight blue-black sky.
+                else -> (0xFF shl 24) or (10 shl 16) or (14 shl 8) or 26
+            }
         }
         val det = MoonDetection(
             detected = true,
-            confidence = 0.9f,
+            confidence = 0.92f,
             centerX = 0.5f,
             centerY = 0.5f,
-            radiusNorm = 32f / 128f,
-            discMeanLuma = 218f,
-            skyMeanLuma = 24f,
+            radiusNorm = 40f / 160f,
+            discMeanLuma = 215f,
+            skyMeanLuma = 15f,
             isEphemerisAligned = true,
-            isOverexposed = false
+            isOverexposed = true
         )
-        val realEnh = MoonEnhancer.enhanceRealMoonPixels(raw, w, h, det, sharpenStrength = 0.7f)
+        val realEnh = MoonEnhancer.enhanceRealMoonPixels(raw, w, h, det, sharpenStrength = 0.6f)
         val snap = LunarEphemeris.compute(
             Instant.parse("2024-01-25T17:54:00Z").toEpochMilli(),
             latitudeDeg = 28.61,
             longitudeDeg = 77.21
         )
-        val disc = LunarSurfaceRenderer.renderLunarDisc(snap, sizePx = 128)
-        val fused = MoonEnhancer.fuseWithAstroDetail(realEnh, w, h, det, disc, discSizePx = 128, blendWeight = 0.85f)
+        val disc = LunarSurfaceRenderer.renderLunarDisc(snap, sizePx = 160, includeEarthshine = false)
+        val enhanced = MoonEnhancer.fuseWithAstroDetail(realEnh, w, h, det, disc, discSizePx = 160, blendWeight = 0.78f)
 
-        // Corner sky pixel should remain deep obsidian black.
-        val corner = fused[0]
-        val cornerLuma = ((corner ushr 16) and 0xFF) + ((corner ushr 8) and 0xFF) + (corner and 0xFF)
-        assertTrue("Expected crushed dark sky corner, got sum=$cornerLuma", cornerLuma < 20)
+        // 1) Twilight sky corner stays dark (no bright artifact or halo stamp).
+        val corner = enhanced[0]
+        val cornerSum = ((corner ushr 16) and 0xFF) + ((corner ushr 8) and 0xFF) + (corner and 0xFF)
+        assertTrue("Expected dark twilight sky corner, got sum=$cornerSum", cornerSum < 55)
 
-        // Center moon pixel should remain clearly illuminated.
-        val center = fused[64 * w + 64]
-        val centerLuma = ((center ushr 16) and 0xFF)
-        assertTrue("Expected illuminated lunar center, got $centerLuma", centerLuma > 60)
+        // 2) Dark cloud band across center remains dark (NOT erased by a sticker!).
+        val cloudPx = enhanced[80 * w + 80]
+        val cloudR = (cloudPx ushr 16) and 0xFF
+        assertTrue("Expected dark cloud preserved (< 60), got $cloudR", cloudR < 60)
+
+        // 3) Sunlit lunar interior keeps warm golden tint (R > B).
+        val moonPx = enhanced[58 * w + 80]
+        val mR = (moonPx ushr 16) and 0xFF
+        val mB = moonPx and 0xFF
+        assertTrue("Expected sunlit golden tint preserved (R=$mR > B=$mB)", mR > mB + 15)
     }
 
     private fun meanOpaqueLuma(pixels: IntArray): Double {

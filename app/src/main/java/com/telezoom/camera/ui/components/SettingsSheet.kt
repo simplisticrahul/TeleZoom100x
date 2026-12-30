@@ -228,7 +228,7 @@ fun SettingsSheet(
                         color = OpticColors.TextSecondary
                     )
                     Text(
-                        text = "REAL Stack enhances only your camera's 5-frame aligned burst pixels. ASTRO Detail projects public-domain NASA/Goddard SVS LRO/LOLA lunar maps (ASU LROC) lit & tilted for your exact GPS location and UTC time onto the detected orb. No NASA endorsement implied.",
+                        text = "REAL Stack enhances only your camera's 5-frame aligned burst pixels. ASTRO Detail uses auto-rotated frequency-separation detail transfer from public-domain NASA/Goddard SVS LRO/LOLA maps (ASU LROC), keeping your photo's real sky, halo, clouds, and color temperature. No NASA endorsement implied.",
                         fontSize = 11.5.sp,
                         lineHeight = 16.sp,
                         color = OpticColors.TextSecondary
